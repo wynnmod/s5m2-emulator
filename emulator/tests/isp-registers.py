@@ -169,19 +169,23 @@ def check_r2y(q, qmp):
 def check_buffer_readers(q, qmp):
     # V3.7's table gives 0x16688000 for category 9. Its observed buffer 0
     # uses the same trigger and three parameter words as category 1.
-    first, last, cat9 = 0x16649000, 0x1664dc00, 0x16689000
+    first, last = 0x16649000, 0x1664dc00
+    cat2, cat9 = 0x16651000, 0x16689000
 
     def words(base):
         return tuple(q(f'readl {base + i * 4:#x}') for i in range(4))
 
     idle = (2, 0, 0, 0)
     for base, params in ((first, (11, 12, 13)), (last, (21, 22, 23)),
-                         (cat9, (31, 32, 33))):
+                         (cat2, (41, 42, 43)), (cat9, (31, 32, 33))):
         assert words(base) == idle, f'buffer reader {base:#x} is not idle'
         for i, value in enumerate(params, start=1):
             q(f'writel {base + i * 4:#x} {value}')
 
     q(f'writel {first:#x} 1')
+    assert words(cat2) == (2, 41, 42, 43)
+    q(f'writel {cat2:#x} 1')
+    assert words(cat2) == (3, 41, 42, 43)
     assert words(cat9) == (2, 31, 32, 33)
     q(f'writel {cat9:#x} 1')
     q(f'writel {cat9 + 12:#x} 34')
@@ -205,7 +209,7 @@ def check_buffer_readers(q, qmp):
     deadline = time.monotonic() + 5
     while q(f'readl {cat9:#x}') != 2 and time.monotonic() < deadline:
         time.sleep(.02)
-    for base in (first, last, cat9):
+    for base in (first, last, cat2, cat9):
         assert words(base) == idle, f'buffer reader {base:#x} did not reset'
 
 

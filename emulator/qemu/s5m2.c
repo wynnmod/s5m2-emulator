@@ -2173,6 +2173,7 @@ typedef struct S5M2MachineState {
     S5M2IspTriggers sen_filters;
     S5M2BufferReader buffer_reader0;
     S5M2BufferReader buffer_reader1;
+    S5M2BufferReader buffer_reader2;
     S5M2BufferReader buffer_reader9;
     S5M2SensorTiming sensor_timing;
     S5M2ReloadTimer rtos_tick;
@@ -6743,6 +6744,9 @@ static void s5m2_init(MachineState *machine)
                        0x16641000, 8);
         s5m2_create_br(s, &s->buffer_reader1, sysmem, "s5m2.addrconv-br1",
                        0x16649000, S5M2_BR_BUFFERS);
+        /* SRO configures the still RAW input through category 2. */
+        s5m2_create_br(s, &s->buffer_reader2, sysmem, "s5m2.addrconv-br2",
+                       0x16651000, S5M2_BR_BUFFERS);
         if (getenv("S5M2_ISP_EXPERIMENTAL")) {
             s5m2_stat_init(&s->statistics, OBJECT(s), sysmem, machine->ram,
                            qemu_allocate_irq(s5m2_rtos_peripheral_irq, s,
@@ -6887,6 +6891,7 @@ static void s5m2_machine_finalize(Object *obj)
         qemu_unregister_reset(s5m2_sensor_p2m_reset, &s->sensor_p2m);
         qemu_unregister_reset(s5m2_br_reset, &s->buffer_reader0);
         qemu_unregister_reset(s5m2_br_reset, &s->buffer_reader1);
+        qemu_unregister_reset(s5m2_br_reset, &s->buffer_reader2);
         for (unsigned pipe = 0; pipe < ARRAY_SIZE(s->r2y); pipe++) {
             qemu_unregister_reset(s5m2_isp_trigger_reset, &s->r2y[pipe]);
         }
