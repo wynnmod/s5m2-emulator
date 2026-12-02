@@ -1726,7 +1726,10 @@ typedef struct S5M2RszBank {
 #define S5M2_SRO_PRCH_BASE 0x4800
 #define S5M2_SRO_PRCH_STRIDE 0x100
 #define S5M2_SRO_RAW_CHANNELS 2
+#define S5M2_SRO_TOP_INT_ENABLE 0x2c
 #define S5M2_SRO_TOP_INT_FLAG 0x30
+#define S5M2_SRO_TOP_VDF0 BIT(0)
+#define S5M2_SRO_TOP_VDF1 BIT(4)
 #define S5M2_SRO_PWCH_INT_ENABLE 0x1c
 #define S5M2_SRO_PWCH_INT_FLAG 0x20
 #define S5M2_SRO_PRCH_INT_ENABLE 0x10
@@ -4954,6 +4957,17 @@ static void s5m2_sro_irq(S5M2MachineState *s, unsigned pipe)
     s5m2_rtos_peripheral_irq(s, intids[pipe] - S5M2_GIC_INTERNAL, !!pending);
 }
 
+static void s5m2_sro_top_irq(S5M2MachineState *s, unsigned pipe)
+{
+    static const unsigned intids[] = { 188, 191 };
+    const uint32_t *top = s->sro_registers[pipe].top;
+    uint32_t pending = top[S5M2_SRO_TOP_INT_ENABLE / 4] &
+                       top[S5M2_SRO_TOP_INT_FLAG / 4] &
+                       (S5M2_SRO_TOP_VDF0 | S5M2_SRO_TOP_VDF1);
+
+    s5m2_rtos_peripheral_irq(s, intids[pipe] - S5M2_GIC_INTERNAL, !!pending);
+}
+
 /* PRCH reads the encoded DDR stream selected by a category 2 bus descriptor.
  * Each still-image view shares the DDR allocation. The end of the memory
  * read can be reported before downstream processing writes a result. */
@@ -5099,6 +5113,10 @@ static void s5m2_sro_write_raw(S5M2IspTriggers *block, unsigned pipe)
             S5M2_SRO_AKICK_START | S5M2_SRO_AKICK_END;
     }
     s5m2_sro_irq(s, pipe);
+    if (akick_running && akick_lines) {
+        sro->top[S5M2_SRO_TOP_INT_FLAG / 4] |= S5M2_SRO_TOP_VDF0;
+        s5m2_sro_top_irq(s, pipe);
+    }
 }
 
 static void s5m2_isp_trigger_write(void *opaque, hwaddr off, uint64_t value,
@@ -5159,6 +5177,9 @@ static void s5m2_isp_trigger_write(void *opaque, hwaddr off, uint64_t value,
                     if (reg == S5M2_SRO_AKICK_TRIGGER && (value & 3) == 1) {
                         s5m2_sro_write_raw(block, j);
                     }
+                    if (reg == S5M2_SRO_TOP_INT_ENABLE || reg == S5M2_SRO_TOP_INT_FLAG) {
+                        s5m2_sro_top_irq(block->sro_machine, j);
+                    }
                 }
             }
         }
@@ -5196,6 +5217,7 @@ static void s5m2_isp_trigger_reset(void *opaque)
             memset(sro, 0, sizeof(*sro));
             sro->akick[0x04 / 4] = 2;
             s5m2_sro_irq(block->sro_machine, pipe);
+            s5m2_sro_top_irq(block->sro_machine, pipe);
         }
     }
 }

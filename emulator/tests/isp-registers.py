@@ -401,6 +401,18 @@ def check_sro_pwch(executable, directory):
         q(f'writel {akick_flags:#x} 0x20')
         assert not q('readl 0xd000214') & irq
 
+        vdf_enable, vdf_flags = 0x1610802c, 0x16108030
+        vdf_irq = 1 << (191 % 32)
+        assert q(f'readl {vdf_flags:#x}') == 1
+        assert not q('readl 0xd000214') & vdf_irq
+        q(f'writel {vdf_enable:#x} 1')
+        assert q('readl 0xd000214') & vdf_irq
+        assert not q('readl 0xd000214') & irq
+        q(f'writel {vdf_flags:#x} 0x10')
+        assert q('readl 0xd000214') & vdf_irq
+        q(f'writel {vdf_flags:#x} 1')
+        assert not q('readl 0xd000214') & vdf_irq
+
         for reader in prch:
             q(f'writel {reader:#x} 2')
         end = 0x423700000
