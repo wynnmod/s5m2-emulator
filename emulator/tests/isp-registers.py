@@ -200,6 +200,68 @@ def check_sro(q, qmp):
         assert q(f'readl {base + pwch0 + enable:#x}') == 0
 
 
+def check_sro_prch(q, qmp):
+    source = 0x403800000
+    bus = source * 2
+    reader = 0x16651400
+    desc = reader + 0x200
+    prch = 0x1610c900  # SRO pipe 1, PRCH channel 1.
+    m2p = 0x1610c100
+    pending = 0xd000214
+    irq1 = 1 << (190 % 32)
+    irq0 = 1 << (187 % 32)
+    pitch, packed_pitch, lines = 0x6400, 0x3e00, 4
+
+    q(f'writeq {desc + 0x10:#x} {bus:#x}')
+    q(f'writeq {desc + 0x20:#x} {source:#x}')
+    for offset, value in ((0, 0x2004), (0x18, pitch * lines), (0x1c, pitch),
+                          (0x28, packed_pitch * lines), (0x2c, packed_pitch),
+                          (0x44, lines << 16 | 0xc3c)):
+        q(f'writel {desc + offset:#x} {value:#x}')
+    q(f'writel {reader + 8:#x} 0x2101')
+    q(f'writel {reader + 12:#x} 1')
+    q(f'writel {reader:#x} 1')
+
+    q(f'writel {source:#x} 0x779a1053')
+    q(f'writeq {prch + 0x40:#x} {bus + pitch // 2:#x}')
+    q(f'writel {prch + 0x0c:#x} 0x203')
+    q(f'writel {prch + 0x80:#x} {pitch:#x}')
+    q(f'writel {prch + 0x84:#x} {lines}')
+    q(f'writel {prch:#x} 1')
+    assert q(f'readl {prch + 0x14:#x}') == 0
+    q(f'writel {m2p:#x} 1')
+    assert q(f'readl {prch + 0x14:#x}') == 1
+    assert q(f'readl {source:#x}') == 0x779a1053
+    assert q(f'readl {pending:#x}') & (irq0 | irq1) == 0
+
+    q(f'writel {prch + 0x10:#x} 1')
+    assert q(f'readl {pending:#x}') & (irq0 | irq1) == irq1
+    q(f'writel {prch + 0x14:#x} 0x10')
+    assert q(f'readl {prch + 0x14:#x}') == 1
+    q(f'writel {prch + 0x14:#x} 1')
+    assert q(f'readl {pending:#x}') & (irq0 | irq1) == 0
+    q(f'writel {prch:#x} 1')
+    assert q(f'readl {prch + 0x14:#x}') == 0
+
+    q(f'writel {prch:#x} 2')
+    q(f'writeq {desc + 0x20:#x} {0x423700000 - packed_pitch:#x}')
+    q(f'writel {prch:#x} 1')
+    assert q(f'readl {prch + 0x14:#x}') == 0
+    assert q(f'readl {pending:#x}') & (irq0 | irq1) == 0
+    q(f'writel {prch:#x} 2')
+    q(f'writeq {desc + 0x20:#x} {source:#x}')
+    q(f'writel {prch:#x} 1')
+    assert q(f'readl {prch + 0x14:#x}') == 1
+
+    qmp('system_reset')
+    deadline = time.monotonic() + 5
+    while q(f'readl {prch:#x}') != 2 and time.monotonic() < deadline:
+        time.sleep(.02)
+    assert q(f'readl {prch:#x}') == 2
+    assert q(f'readl {prch + 0x14:#x}') == 0
+    assert q(f'readl {pending:#x}') & (irq0 | irq1) == 0
+
+
 def check_buffer_readers(q, qmp):
     # V3.7's table gives 0x16688000 for category 9. Its observed buffer 0
     # uses the same trigger and three parameter words as category 1.
@@ -334,6 +396,7 @@ def main():
             check_sensor_p2m(q, qmp)
             check_r2y(q, qmp)
             check_sro(q, qmp)
+            check_sro_prch(q, qmp)
             for slot in range(8):
                 reg = 0x16641000 + slot * 0x400
                 assert q(f'readl {reg:#x}') == 2
@@ -353,7 +416,7 @@ def main():
             check_buffer_readers(q, qmp)
             check_sensor_receiver(q, qmp)
             check_sensor_flags(q, qmp)
-    print('PASS: F_B2R/TDNR, R2Y, SRO and SEN.P2M triggers, frame configuration, '
+    print('PASS: F_B2R/TDNR, R2Y, SRO PRCH and SEN.P2M, frame configuration, '
           'zoom ports, reset, IEFW SRAM, buffer readers, sensor PHY, SLVS-EC and sensor W1C.')
 
 

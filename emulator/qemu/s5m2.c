@@ -1713,12 +1713,21 @@ typedef struct S5M2RszBank {
 #define S5M2_ISP_MAX_TRIGGERS 36
 #define S5M2_SRO_PWCH_BASE 0x3e00
 #define S5M2_SRO_PWCH_STRIDE 0x100
+#define S5M2_SRO_M2P_BASE 0x4000
+#define S5M2_SRO_PRCH_BASE 0x4800
+#define S5M2_SRO_PRCH_STRIDE 0x100
+#define S5M2_SRO_RAW_CHANNELS 2
 #define S5M2_SRO_TOP_INT_FLAG 0x30
 #define S5M2_SRO_PWCH_INT_FLAG 0x20
+#define S5M2_SRO_PRCH_INT_ENABLE 0x10
+#define S5M2_SRO_PRCH_INT_FLAG 0x14
+#define S5M2_SRO_PRCH_DONE BIT(0)
 
 typedef struct S5M2SroRegisters {
     uint32_t top[0x64 / 4];
     uint32_t pwch[2][0x84 / 4];
+    uint32_t prch[S5M2_SRO_RAW_CHANNELS][0x90 / 4];
+    uint8_t *raw[S5M2_SRO_RAW_CHANNELS];
 } S5M2SroRegisters;
 
 typedef struct S5M2IspTriggers {
@@ -1728,7 +1737,7 @@ typedef struct S5M2IspTriggers {
     const unsigned *offsets;
     size_t count;
     bool running[S5M2_ISP_PIPES][S5M2_ISP_MAX_TRIGGERS];
-    S5M2SroRegisters *sro_registers;
+    struct S5M2MachineState *sro_machine;
 } S5M2IspTriggers;
 
 #define S5M2_TDNR_STRIDE 0x1000
@@ -4833,6 +4842,18 @@ static uint32_t *s5m2_sro_register(S5M2SroRegisters *sro, unsigned offset)
     case 0x60:
         return &sro->top[offset / 4];
     }
+    if (offset >= S5M2_SRO_PRCH_BASE &&
+        offset < S5M2_SRO_PRCH_BASE +
+                 S5M2_SRO_RAW_CHANNELS * S5M2_SRO_PRCH_STRIDE) {
+        unsigned channel_offset = offset - S5M2_SRO_PRCH_BASE;
+        unsigned channel = channel_offset / S5M2_SRO_PRCH_STRIDE;
+        unsigned reg = channel_offset % S5M2_SRO_PRCH_STRIDE;
+
+        if (reg < sizeof(sro->prch[channel])) {
+            return &sro->prch[channel][reg / 4];
+        }
+        return NULL;
+    }
 
     unsigned channel_offset = offset - S5M2_SRO_PWCH_BASE;
     unsigned channel = channel_offset / S5M2_SRO_PWCH_STRIDE;
@@ -4864,13 +4885,101 @@ static uint64_t s5m2_isp_trigger_read(void *opaque, hwaddr off, unsigned size)
                        s5m2_isp_trigger_shift(block, reg);
             }
         }
-        if (block->sro_registers) {
-            uint32_t *value = s5m2_sro_register(&block->sro_registers[pipe], reg);
+        if (block->sro_machine) {
+            S5M2SroRegisters *sro = &block->sro_machine->sro_registers[pipe];
+            uint32_t *value = s5m2_sro_register(sro, reg);
 
             return value ? *value : 0;
         }
     }
     return 0;
+}
+
+static void s5m2_sro_irq(S5M2MachineState *s, unsigned pipe)
+{
+    static const unsigned intids[] = { 187, 190 };
+    S5M2SroRegisters *sro = &s->sro_registers[pipe];
+    uint32_t pending = 0;
+
+    for (unsigned channel = 0; channel < ARRAY_SIZE(sro->prch); channel++) {
+        const uint32_t *prch = sro->prch[channel];
+
+        pending |= prch[S5M2_SRO_PRCH_INT_ENABLE / 4] &
+                   prch[S5M2_SRO_PRCH_INT_FLAG / 4];
+    }
+    s5m2_rtos_peripheral_irq(s, intids[pipe] - S5M2_GIC_INTERNAL, !!pending);
+}
+
+/* PRCH reads the encoded DDR stream selected by a category 2 bus descriptor.
+ * Each still-image view shares the DDR allocation. The end of the memory
+ * read can be reported before downstream processing writes a result. */
+static void s5m2_sro_read_raw(S5M2MachineState *s, unsigned pipe, unsigned channel)
+{
+    S5M2SroRegisters *sro = &s->sro_registers[pipe];
+    const uint32_t *prch = sro->prch[channel];
+    MemoryRegion *ram = MACHINE(s)->ram;
+    uint64_t address = s5m2_sen_u64(&prch[0x40 / 4]);
+    uint32_t pitch = prch[0x80 / 4];
+    uint32_t lines = prch[0x84 / 4];
+    uint64_t bus_bytes = (uint64_t)pitch * lines;
+    uint64_t capacity = memory_region_size(ram);
+
+    if (sro->raw[channel] || prch[0x0c / 4] != 0x203 ||
+        !address || !pitch || !lines) {
+        return;
+    }
+    for (unsigned slot = 0; slot < S5M2_BR_BUFFERS; slot++) {
+        const uint32_t *br = s->buffer_reader2.regs[slot];
+        const uint32_t *desc = s->sro_buffer_descriptors.regs[slot];
+        uint64_t bus = s5m2_sen_u64(&desc[0x10 / 4]);
+        uint64_t source = s5m2_sen_u64(&desc[0x20 / 4]);
+        uint32_t length = desc[0x28 / 4];
+        uint32_t ddr_pitch = desc[0x2c / 4];
+
+        if (!(br[0] & 1) || br[2] != (0x2100 | channel) || br[3] != 1 ||
+            desc[0] != 0x2004 || address < bus ||
+            address - bus != channel * (pitch / 2) ||
+            desc[0x18 / 4] != bus_bytes || desc[0x1c / 4] != pitch ||
+            desc[0x44 / 4] >> 16 != lines || !ddr_pitch ||
+            (uint64_t)ddr_pitch * lines != length || length > SEN_RAW_SIZE ||
+            length > capacity || source < S5M2_RAM_BASE ||
+            source - S5M2_RAM_BASE > capacity - length) {
+            continue;
+        }
+
+        uint8_t *ddr = memory_region_get_ram_ptr(ram);
+
+        sro->raw[channel] = g_memdup2(ddr + (source - S5M2_RAM_BASE), length);
+        sro->prch[channel][S5M2_SRO_PRCH_INT_FLAG / 4] |= S5M2_SRO_PRCH_DONE;
+        s5m2_sro_irq(s, pipe);
+        return;
+    }
+}
+
+static void s5m2_sro_update_reader(S5M2IspTriggers *block, unsigned pipe,
+                                   unsigned reg, bool running)
+{
+    S5M2MachineState *s = block->sro_machine;
+    unsigned base = pipe * block->pipe_stride;
+    bool read_port = reg >= S5M2_SRO_PRCH_BASE;
+    unsigned port_base = read_port ? S5M2_SRO_PRCH_BASE : S5M2_SRO_M2P_BASE;
+
+    if (reg < port_base ||
+        reg >= port_base + S5M2_SRO_RAW_CHANNELS * S5M2_SRO_PRCH_STRIDE) {
+        return;
+    }
+    unsigned channel_offset = reg - port_base;
+    unsigned channel = channel_offset / S5M2_SRO_PRCH_STRIDE;
+
+    if (!running && read_port) {
+        g_clear_pointer(&s->sro_registers[pipe].raw[channel], g_free);
+    } else if (running &&
+               s5m2_isp_trigger_read(block, base + S5M2_SRO_PRCH_BASE +
+                                     channel_offset, 4) == 1 &&
+               s5m2_isp_trigger_read(block, base + S5M2_SRO_M2P_BASE +
+                                     channel_offset, 4) == 1) {
+        s5m2_sro_read_raw(s, pipe, channel);
+    }
 }
 
 static void s5m2_isp_trigger_write(void *opaque, hwaddr off, uint64_t value,
@@ -4886,24 +4995,36 @@ static void s5m2_isp_trigger_write(void *opaque, hwaddr off, uint64_t value,
                 if (pipe == j || pipe == S5M2_ISP_PIPES) {
                     block->running[j][i] =
                         extract32(value, s5m2_isp_trigger_shift(block, reg), 2) == 1;
+                    if (block->sro_machine) {
+                        s5m2_sro_update_reader(block, j, reg, block->running[j][i]);
+                    }
                 }
             }
             return;
         }
     }
 
-    if (block->sro_registers) {
+    if (block->sro_machine) {
+        bool prch = reg >= S5M2_SRO_PRCH_BASE &&
+                    reg < S5M2_SRO_PRCH_BASE +
+                          S5M2_SRO_RAW_CHANNELS * S5M2_SRO_PRCH_STRIDE;
+        unsigned prch_reg = (reg - S5M2_SRO_PRCH_BASE) % S5M2_SRO_PRCH_STRIDE;
         bool clear = reg == S5M2_SRO_TOP_INT_FLAG ||
                      reg == S5M2_SRO_PWCH_BASE + S5M2_SRO_PWCH_INT_FLAG ||
                      reg == S5M2_SRO_PWCH_BASE + S5M2_SRO_PWCH_STRIDE +
-                            S5M2_SRO_PWCH_INT_FLAG;
+                            S5M2_SRO_PWCH_INT_FLAG ||
+                     (prch && prch_reg == S5M2_SRO_PRCH_INT_FLAG);
 
         for (unsigned j = 0; j < S5M2_ISP_PIPES; j++) {
             if (pipe == j || pipe == S5M2_ISP_PIPES) {
-                uint32_t *slot = s5m2_sro_register(&block->sro_registers[j], reg);
+                S5M2SroRegisters *sro = &block->sro_machine->sro_registers[j];
+                uint32_t *slot = s5m2_sro_register(sro, reg);
 
                 if (slot) {
                     *slot = clear ? *slot & ~(uint32_t)value : value;
+                    if (prch && (clear || prch_reg == S5M2_SRO_PRCH_INT_ENABLE)) {
+                        s5m2_sro_irq(block->sro_machine, j);
+                    }
                 }
             }
         }
@@ -4931,9 +5052,16 @@ static void s5m2_isp_trigger_reset(void *opaque)
     S5M2IspTriggers *block = opaque;
 
     memset(block->running, 0, sizeof(block->running));
-    if (block->sro_registers) {
-        memset(block->sro_registers, 0,
-               S5M2_ISP_PIPES * sizeof(*block->sro_registers));
+    if (block->sro_machine) {
+        for (unsigned pipe = 0; pipe < S5M2_ISP_PIPES; pipe++) {
+            S5M2SroRegisters *sro = &block->sro_machine->sro_registers[pipe];
+
+            for (unsigned ch = 0; ch < ARRAY_SIZE(sro->raw); ch++) {
+                g_clear_pointer(&sro->raw[ch], g_free);
+            }
+            memset(sro, 0, sizeof(*sro));
+            s5m2_sro_irq(block->sro_machine, pipe);
+        }
     }
 }
 
@@ -5243,7 +5371,7 @@ static void s5m2_create_isp_triggers(S5M2MachineState *s,
                                      const unsigned *offsets, size_t count)
 {
     unsigned ports = dual_pipe ? S5M2_ISP_PIPES + 1 : 1;
-    const MemoryRegionOps *ops = block->sro_registers ?
+    const MemoryRegionOps *ops = block->sro_machine ?
                                  &s5m2_sro_ops : &s5m2_isp_trigger_ops;
 
     assert(count <= S5M2_ISP_MAX_TRIGGERS);
@@ -5405,7 +5533,7 @@ static void s5m2_create_isp_pipeline(S5M2MachineState *s, MemoryRegion *sysmem)
     s5m2_create_isp_triggers(s, &s->b2b, sysmem, "s5m2.b2b",
                              0x16200000, 0x8000, true,
                              b2b, ARRAY_SIZE(b2b));
-    s->sro.sro_registers = s->sro_registers;
+    s->sro.sro_machine = s;
     s5m2_create_isp_triggers(s, &s->sro, sysmem, "s5m2.sro",
                              0x16100000, 0x8000, true,
                              sro, ARRAY_SIZE(sro));
@@ -7025,6 +7153,13 @@ static void s5m2_machine_finalize(Object *obj)
         qemu_unregister_reset(s5m2_sro_buffer_descriptors_reset,
                               &s->sro_buffer_descriptors);
         qemu_unregister_reset(s5m2_isp_trigger_reset, &s->sro);
+        for (unsigned pipe = 0; pipe < S5M2_ISP_PIPES; pipe++) {
+            S5M2SroRegisters *sro = &s->sro_registers[pipe];
+
+            for (unsigned ch = 0; ch < ARRAY_SIZE(sro->raw); ch++) {
+                g_free(sro->raw[ch]);
+            }
+        }
         for (unsigned pipe = 0; pipe < ARRAY_SIZE(s->r2y); pipe++) {
             qemu_unregister_reset(s5m2_isp_trigger_reset, &s->r2y[pipe]);
         }
