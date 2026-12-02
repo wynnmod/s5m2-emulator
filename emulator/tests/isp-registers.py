@@ -170,12 +170,39 @@ def check_sro(q, qmp):
     first, second, broadcast = 0x16100000, 0x16108000, 0x16110000
     control, pwch0, pwch1 = 0x10, 0x3e00, 0x3f00
     address, enable, flags = 0x40, 0x1c, 0x20
+    pg, akick = 0x100, 0x7804
+    pg_regs = (0x11, 0x7dc, 0xc3c, 0xd, 0x32, 0)
 
     q(f'writeq {second + control:#x} 0x100100010')
     assert q(f'readq {second + control:#x}') == 0x100100010
     assert q(f'readq {first + control:#x}') == 0
     q(f'writel {second + control:#x} 0x100011')
     assert q(f'readq {second + control:#x}') == 0x100100011
+
+    for index, value in enumerate(pg_regs, start=1):
+        q(f'writel {second + pg + 4 * index:#x} {value:#x}')
+    for index, value in enumerate(pg_regs, start=1):
+        assert q(f'readl {second + pg + 4 * index:#x}') == value
+        assert q(f'readl {first + pg + 4 * index:#x}') == 0
+    for command, expected in ((1, 1), (0, 2), (1, 1), (2, 2)):
+        q(f'writel {broadcast + pg:#x} {command}')
+        for base in (first, second):
+            assert q(f'readl {base + pg:#x}') == expected
+    q(f'writel {second + pg:#x} 1')
+    assert q(f'readl {first + pg:#x}') == 2
+    assert q(f'readl {second + pg:#x}') == 1
+
+    q(f'writel {second + akick:#x} 0x11')
+    assert q(f'readl {first + akick:#x}') == 2
+    assert q(f'readl {second + akick:#x}') == 0x11
+    q(f'writel {second + akick:#x} 0x10')
+    assert q(f'readl {second + akick:#x}') == 0x12
+    q(f'writel {broadcast + akick:#x} 1')
+    for base in (first, second):
+        assert q(f'readl {base + akick:#x}') == 1
+    q(f'writeq {second + 0x7900:#x} 0x1020304050607080')
+    assert q(f'readq {second + 0x7900:#x}') == 0x1020304050607080
+    assert q(f'readq {first + 0x7900:#x}') == 0
 
     q(f'writeq {second + pwch0 + address:#x} 0x48e834c80')
     q(f'writeq {second + pwch1 + address:#x} 0x48e837e80')
@@ -196,6 +223,10 @@ def check_sro(q, qmp):
         time.sleep(.02)
     for base in (first, second):
         assert q(f'readq {base + control:#x}') == 0
+        assert q(f'readl {base + pg:#x}') == 2
+        assert q(f'readl {base + pg + 4:#x}') == 0
+        assert q(f'readl {base + akick:#x}') == 2
+        assert q(f'readq {base + 0x7900:#x}') == 0
         assert q(f'readq {base + pwch0 + address:#x}') == 0
         assert q(f'readl {base + pwch0 + enable:#x}') == 0
 

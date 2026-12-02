@@ -1710,7 +1710,11 @@ typedef struct S5M2RszBank {
 
 /* TDNR and LTM expose two individually readable pipes and a broadcast port. */
 #define S5M2_ISP_PIPES 2
-#define S5M2_ISP_MAX_TRIGGERS 36
+#define S5M2_ISP_MAX_TRIGGERS 37
+#define S5M2_SRO_PG_BASE 0x100
+#define S5M2_SRO_AKICK_BASE 0x7800
+#define S5M2_SRO_AKICK_TRIGGER (S5M2_SRO_AKICK_BASE + 0x04)
+#define S5M2_SRO_AKICK_INT_FLAG (S5M2_SRO_AKICK_BASE + 0x14)
 #define S5M2_SRO_P2M_BASE 0x3c00
 #define S5M2_SRO_PWCH_BASE 0x3e00
 #define S5M2_SRO_PWCH_STRIDE 0x100
@@ -1733,6 +1737,8 @@ typedef struct S5M2RszBank {
 
 typedef struct S5M2SroRegisters {
     uint32_t top[0x64 / 4];
+    uint32_t pg[0x1c / 4];
+    uint32_t akick[0x418 / 4];
     uint32_t p2m[S5M2_SRO_RAW_CHANNELS][0x7c / 4];
     uint32_t pwch[S5M2_SRO_RAW_CHANNELS][0x84 / 4];
     uint32_t prch[S5M2_SRO_RAW_CHANNELS][0x90 / 4];
@@ -4852,6 +4858,13 @@ static uint32_t *s5m2_sro_register(S5M2SroRegisters *sro, unsigned offset)
     case 0x50:
     case 0x60:
         return &sro->top[offset / 4];
+    case S5M2_SRO_PG_BASE + 0x04 ... S5M2_SRO_PG_BASE + 0x18:
+        return &sro->pg[(offset - S5M2_SRO_PG_BASE) / 4];
+    case S5M2_SRO_AKICK_TRIGGER ... S5M2_SRO_AKICK_INT_FLAG:
+    case S5M2_SRO_AKICK_BASE + 0xa0 ... S5M2_SRO_AKICK_BASE + 0xc8:
+    case S5M2_SRO_AKICK_BASE + 0x100 ... S5M2_SRO_AKICK_BASE + 0x2bc:
+    case S5M2_SRO_AKICK_BASE + 0x400 ... S5M2_SRO_AKICK_BASE + 0x414:
+        return &sro->akick[(offset - S5M2_SRO_AKICK_BASE) / 4];
     }
     if (offset >= S5M2_SRO_P2M_BASE && offset < S5M2_SRO_PWCH_BASE) {
         unsigned channel_offset = offset - S5M2_SRO_P2M_BASE;
@@ -5109,10 +5122,13 @@ static void s5m2_isp_trigger_write(void *opaque, hwaddr off, uint64_t value,
         unsigned prch_reg = (reg - S5M2_SRO_PRCH_BASE) % S5M2_SRO_PRCH_STRIDE;
         bool pwch = reg >= S5M2_SRO_PWCH_BASE && reg < S5M2_SRO_M2P_BASE;
         unsigned pwch_reg = (reg - S5M2_SRO_PWCH_BASE) % S5M2_SRO_PWCH_STRIDE;
-        bool clear = reg == S5M2_SRO_TOP_INT_FLAG ||
+        bool clear = reg == S5M2_SRO_TOP_INT_FLAG || reg == S5M2_SRO_AKICK_INT_FLAG ||
                      (pwch && pwch_reg == S5M2_SRO_PWCH_INT_FLAG) ||
                      (prch && prch_reg == S5M2_SRO_PRCH_INT_FLAG);
 
+        if (reg == S5M2_SRO_AKICK_TRIGGER) {
+            value = deposit32(value, 0, 2, (value & 3) == 1 ? 1 : 2);
+        }
         for (unsigned j = 0; j < S5M2_ISP_PIPES; j++) {
             if (pipe == j || pipe == S5M2_ISP_PIPES) {
                 S5M2SroRegisters *sro = &block->sro_machine->sro_registers[j];
@@ -5159,6 +5175,7 @@ static void s5m2_isp_trigger_reset(void *opaque)
                 g_clear_pointer(&sro->raw[ch], g_bytes_unref);
             }
             memset(sro, 0, sizeof(*sro));
+            sro->akick[0x04 / 4] = 2;
             s5m2_sro_irq(block->sro_machine, pipe);
         }
     }
@@ -5627,6 +5644,7 @@ static void s5m2_create_isp_pipeline(S5M2MachineState *s, MemoryRegion *sysmem)
     };
     static const unsigned sro[] = {
         /* SRO stop checks depend on the configured container links. */
+        S5M2_SRO_PG_BASE,
         0x0400, 0x1000, 0x1800, 0x2000, 0x2400, 0x2800, 0x2900,
         0x2b00, 0x2c00, 0x2e00, 0x2f00, 0x3000, 0x3400, 0x3800,
         0x3c00, 0x3d00, /* IM_PRO_SRO_P2M_Get_Trg channels 0 and 1 */
