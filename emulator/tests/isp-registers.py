@@ -231,7 +231,7 @@ def check_sro(q, qmp):
         assert q(f'readl {base + pwch0 + enable:#x}') == 0
 
 
-def configure_sro_reader(q, source, channel, lines):
+def configure_sro_reader(q, source, channel, lines, *, read_x=0, read_width=0xc3c):
     bus = source * 2
     reader = 0x16651000 + channel * 0x400
     desc = reader + 0x200
@@ -243,16 +243,18 @@ def configure_sro_reader(q, source, channel, lines):
     q(f'writeq {desc + 0x20:#x} {source:#x}')
     for offset, value in ((0, 0x2004), (0x18, pitch * lines), (0x1c, pitch),
                           (0x28, packed_pitch * lines), (0x2c, packed_pitch),
-                          (0x44, lines << 16 | 0xc3c)):
+                          (0x44, lines << 16 | read_width),
+                          (0x4c, channel * 0x17c0 + read_x)):
         q(f'writel {desc + offset:#x} {value:#x}')
     q(f'writel {reader + 8:#x} {0x2100 | channel:#x}')
     q(f'writel {reader + 12:#x} 1')
     q(f'writel {reader:#x} 1')
 
-    q(f'writeq {prch + 0x40:#x} {bus + channel * pitch // 2:#x}')
+    q(f'writeq {prch + 0x40:#x} {bus + channel * pitch // 2 + 2 * read_x:#x}')
     q(f'writel {prch + 0x0c:#x} 0x203')
     q(f'writel {prch + 0x80:#x} {pitch:#x}')
     q(f'writel {prch + 0x84:#x} {lines}')
+    q(f'writel {prch + 0x88:#x} {read_width * 2:#x}')
     return prch, m2p, desc
 
 
@@ -304,6 +306,7 @@ def check_sro_pwch(executable, directory):
     pitch, row_bytes, lines = 0x6400, 0xbf8 * 4, 0x7d4
     source_file = directory / 'sro-test-source'
     pixels = directory / 'sro-test-pixels'
+    window2 = directory / 'sro-test-window2'
     dump = directory / 'sro-test-ddr'
     with source_file.open('wb') as frame:
         frame.write(b'\x55')
@@ -315,7 +318,17 @@ def check_sro_pwch(executable, directory):
         for left, right in rows:
             frame.write(left)
             frame.write(right)
-    env = {'S5M2_SEN_RAW_FRAME': str(source_file), 'S5M2_SRO_RAW_OUTPUT': str(pixels)}
+    window2_width = 0xb80
+    window2_row_bytes = window2_width * 4
+    window2_rows = tuple((bytes([row % 251]) * window2_row_bytes,
+                          bytes([253 - row % 251]) * window2_row_bytes)
+                         for row in range(lines))
+    with window2.open('wb') as frame:
+        for left, right in window2_rows:
+            frame.write(left)
+            frame.write(right)
+    env = {'S5M2_SEN_RAW_FRAME': str(source_file), 'S5M2_SRO_RAW_OUTPUT': str(pixels),
+           'S5M2_SRO_RAW_OUTPUT_WINDOW2': str(window2)}
     with machine(executable, directory, env) as (q, qmp):
         qmp('cont')
         prch = []
@@ -424,6 +437,28 @@ def check_sro_pwch(executable, directory):
             q(f'writel {reader:#x} 1')
         assert transfers() == (0, 0)
         assert q(f'readb {bad_dest:#x}') == 0x91
+
+        q(f'writel {akick:#x} 2')
+        window2_dest = dest + 0x4000000
+        for channel, reader in enumerate(prch):
+            q(f'writel {reader:#x} 2')
+            configure_sro_reader(q, source, channel, 2012, read_x=0xbc4, read_width=0xbc4)
+            p2m = 0x1610bc00 + channel * 0x100
+            q(f'writel {p2m + 0x54:#x} 0x3c')
+            q(f'writel {p2m + 0x5c:#x} {window2_width:#x}')
+            writer = pwch[channel]
+            q(f'writeq {writer + 0x40:#x} {window2_dest + channel * pitch // 2:#x}')
+            q(f'writel {reader:#x} 1')
+        assert transfers() == (0, 0)
+        q(f'writel {akick:#x} 1')
+        assert transfers() == (1, 1)
+        qmp('pmemsave', val=window2_dest, size=pitch * lines, filename=str(dump))
+        data = dump.read_bytes()
+        for row, (left, right) in enumerate(window2_rows):
+            start = row * pitch
+            right_start = start + pitch // 2
+            assert data[start:start + window2_row_bytes] == left
+            assert data[right_start:right_start + window2_row_bytes] == right
 
 
 def check_buffer_readers(q, qmp):

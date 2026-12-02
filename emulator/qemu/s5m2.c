@@ -1737,10 +1737,19 @@ typedef struct S5M2RszBank {
 #define S5M2_SRO_PRCH_DONE BIT(0)
 #define S5M2_SRO_PWCH_DONE BIT(0)
 #define S5M2_SRO_OUTPUT_LINES 0x7d4
-#define S5M2_SRO_OUTPUT_WIDTH 0xbf8
-#define S5M2_SRO_OUTPUT_ROW_BYTES (S5M2_SRO_OUTPUT_WIDTH * 4)
-#define S5M2_SRO_OUTPUT_SIZE (S5M2_SRO_OUTPUT_ROW_BYTES * S5M2_SRO_OUTPUT_LINES * \
-                              S5M2_SRO_RAW_CHANNELS)
+
+typedef struct S5M2SroRawWindow {
+    const char *output_env;
+    unsigned read_x;
+    unsigned read_width;
+    unsigned write_x;
+    unsigned write_width;
+} S5M2SroRawWindow;
+
+static const S5M2SroRawWindow s5m2_sro_windows[] = {
+    { "S5M2_SRO_RAW_OUTPUT",         0,     0xc3c, 0x08, 0xbf8 },
+    { "S5M2_SRO_RAW_OUTPUT_WINDOW2", 0xbc4, 0xbc4, 0x3c, 0xb80 },
+};
 
 typedef struct S5M2SroRegisters {
     uint32_t top[0x64 / 4];
@@ -1750,6 +1759,8 @@ typedef struct S5M2SroRegisters {
     uint32_t pwch[S5M2_SRO_RAW_CHANNELS][0x84 / 4];
     uint32_t prch[S5M2_SRO_RAW_CHANNELS][0x90 / 4];
     GBytes *raw[S5M2_SRO_RAW_CHANNELS];
+    unsigned raw_read_x[S5M2_SRO_RAW_CHANNELS];
+    unsigned raw_read_width[S5M2_SRO_RAW_CHANNELS];
     bool written;
 } S5M2SroRegisters;
 
@@ -2221,7 +2232,7 @@ typedef struct S5M2MachineState {
     S5M2IspTriggers b2b;
     S5M2IspTriggers sro;
     S5M2SroRegisters sro_registers[S5M2_ISP_PIPES];
-    uint8_t *sro_output;
+    uint8_t *sro_output[ARRAY_SIZE(s5m2_sro_windows)];
     S5M2IspTriggers r2y[2];
     S5M2IspTriggers sen_filters;
     S5M2BufferReader buffer_reader0;
@@ -4993,10 +5004,16 @@ static void s5m2_sro_read_raw(S5M2MachineState *s, unsigned pipe, unsigned chann
         uint64_t source = s5m2_sen_u64(&desc[0x20 / 4]);
         uint32_t length = desc[0x28 / 4];
         uint32_t ddr_pitch = desc[0x2c / 4];
+        uint32_t region_x = desc[0x4c / 4];
+        uint32_t width = extract32(desc[0x44 / 4], 0, 16);
+        uint32_t lane_x = channel * 0x17c0;
+        uint32_t lane_bytes = pitch / S5M2_SRO_RAW_CHANNELS;
+        uint64_t read_x = region_x - lane_x;
 
         if (!(br[0] & 1) || br[2] != (0x2100 | channel) || br[3] != 1 ||
-            desc[0] != 0x2004 || address < bus ||
-            address - bus != channel * (pitch / 2) ||
+            desc[0] != 0x2004 || region_x < lane_x || !width ||
+            (read_x + width) * 2 > lane_bytes || prch[0x88 / 4] != width * 2 ||
+            address < bus || address - bus != channel * lane_bytes + read_x * 2 ||
             desc[0x18 / 4] != bus_bytes || desc[0x1c / 4] != pitch ||
             desc[0x44 / 4] >> 16 != lines || !ddr_pitch ||
             (uint64_t)ddr_pitch * lines != length || length > SEN_RAW_SIZE ||
@@ -5008,6 +5025,8 @@ static void s5m2_sro_read_raw(S5M2MachineState *s, unsigned pipe, unsigned chann
         uint8_t *ddr = memory_region_get_ram_ptr(ram);
 
         sro->raw[channel] = g_bytes_new(ddr + (source - S5M2_RAM_BASE), length);
+        sro->raw_read_x[channel] = read_x;
+        sro->raw_read_width[channel] = width;
         sro->prch[channel][S5M2_SRO_PRCH_INT_FLAG / 4] |= S5M2_SRO_PRCH_DONE;
         s5m2_sro_irq(s, pipe);
         return;
@@ -5050,31 +5069,48 @@ static void s5m2_sro_write_raw(S5M2IspTriggers *block, unsigned pipe)
     uint64_t capacity = memory_region_size(ram);
     uint64_t offsets[S5M2_SRO_RAW_CHANNELS];
     unsigned base = pipe * block->pipe_stride;
-    unsigned pitch = SEN_RAW_BUS_PITCH;
-    unsigned row_bytes = S5M2_SRO_OUTPUT_ROW_BYTES;
-    uint64_t span = (uint64_t)(S5M2_SRO_OUTPUT_LINES - 1) * pitch + row_bytes;
+    const unsigned pitch = SEN_RAW_BUS_PITCH;
+    const S5M2SroRawWindow *window = NULL;
+    const uint8_t *src = NULL;
     bool akick_running = (SRO_AKICK_REG(sro, S5M2_SRO_AKICK_TRIGGER) & 3) == 1;
     uint32_t akick_lines = SRO_AKICK_REG(sro, S5M2_SRO_AKICK_LINES);
 
-    if (!s->sro_output || sro->written ||
+    if (sro->written ||
         (akick_lines && (!akick_running || akick_lines != SEN_RAW_LINES))) {
         return;
     }
+    for (unsigned i = 0; i < ARRAY_SIZE(s5m2_sro_windows); i++) {
+        const S5M2SroRawWindow *candidate = &s5m2_sro_windows[i];
+
+        if (s->sro_output[i] && sro->p2m[0][0x54 / 4] == candidate->write_x &&
+            sro->p2m[0][0x5c / 4] == candidate->write_width) {
+            window = candidate;
+            src = s->sro_output[i];
+            break;
+        }
+    }
+    if (!window) {
+        return;
+    }
+    const unsigned row_bytes = window->write_width * 4;
+    const uint64_t span = (uint64_t)(S5M2_SRO_OUTPUT_LINES - 1) * pitch + row_bytes;
+
     for (unsigned channel = 0; channel < S5M2_SRO_RAW_CHANNELS; channel++) {
         unsigned delta = channel * S5M2_SRO_PWCH_STRIDE;
         const uint32_t *p2m = sro->p2m[channel];
         const uint32_t *pwch = sro->pwch[channel];
         uint64_t dest = s5m2_sen_u64(&pwch[0x40 / 4]);
 
-        if (!sro->raw[channel] ||
+        if (!sro->raw[channel] || sro->raw_read_x[channel] != window->read_x ||
+            sro->raw_read_width[channel] != window->read_width ||
             s5m2_isp_trigger_read(block, base + S5M2_SRO_P2M_BASE + delta, 4) != 1 ||
             s5m2_isp_trigger_read(block, base + S5M2_SRO_PWCH_BASE + delta, 4) != 1 ||
             p2m[0x04 / 4] != 1 || p2m[0x08 / 4] != 0x300 ||
             p2m[0x0c / 4] != 0x800 || p2m[0x10 / 4] ||
             p2m[0x14 / 4] != 0xffff || p2m[0x18 / 4] != 0xce ||
-            p2m[0x50 / 4] != 4 || p2m[0x54 / 4] != 8 ||
+            p2m[0x50 / 4] != 4 || p2m[0x54 / 4] != window->write_x ||
             p2m[0x58 / 4] != S5M2_SRO_OUTPUT_LINES ||
-            p2m[0x5c / 4] != S5M2_SRO_OUTPUT_WIDTH || p2m[0x78 / 4] ||
+            p2m[0x5c / 4] != window->write_width || p2m[0x78 / 4] ||
             pwch[0x04 / 4] != 1 || pwch[0x0c / 4] != 0x203 ||
             pwch[0x80 / 4] != pitch || dest < S5M2_RAM_BASE ||
             span > capacity || dest - S5M2_RAM_BASE > capacity - span) {
@@ -5095,7 +5131,6 @@ static void s5m2_sro_write_raw(S5M2IspTriggers *block, unsigned pipe)
     }
 
     uint8_t *ddr = memory_region_get_ram_ptr(ram);
-    const uint8_t *src = s->sro_output;
 
     for (unsigned row = 0; row < S5M2_SRO_OUTPUT_LINES; row++) {
         for (unsigned channel = 0; channel < S5M2_SRO_RAW_CHANNELS; channel++) {
@@ -5642,24 +5677,29 @@ static void s5m2_create_rsz(S5M2MachineState *s, MemoryRegion *sysmem)
 
 static void s5m2_sro_load_output(S5M2MachineState *s)
 {
-    const char *path = getenv("S5M2_SRO_RAW_OUTPUT");
-    struct stat st;
-    char *pixels = NULL;
-    gsize size;
+    for (unsigned i = 0; i < ARRAY_SIZE(s5m2_sro_windows); i++) {
+        const S5M2SroRawWindow *window = &s5m2_sro_windows[i];
+        const char *path = getenv(window->output_env);
+        unsigned expected_size = window->write_width * 4 * S5M2_SRO_OUTPUT_LINES *
+                                 S5M2_SRO_RAW_CHANNELS;
+        struct stat st;
+        char *pixels = NULL;
+        gsize size;
 
-    if (!path) {
-        return;
+        if (!path) {
+            continue;
+        }
+        if (!s->sensor_write.frame || stat(path, &st) < 0 ||
+            !S_ISREG(st.st_mode) || st.st_size != expected_size ||
+            !g_file_get_contents(path, &pixels, &size, NULL) || size != expected_size) {
+            error_report("s5m2: %s requires a paired SEN RAW input and "
+                         "a %u-byte output file: %s", window->output_env,
+                         expected_size, path);
+            g_free(pixels);
+            continue;
+        }
+        s->sro_output[i] = (uint8_t *)pixels;
     }
-    if (!s->sensor_write.frame || stat(path, &st) < 0 ||
-        !S_ISREG(st.st_mode) || st.st_size != S5M2_SRO_OUTPUT_SIZE ||
-        !g_file_get_contents(path, &pixels, &size, NULL) ||
-        size != S5M2_SRO_OUTPUT_SIZE) {
-        error_report("s5m2: SRO output requires a paired SEN RAW input and "
-                     "a %u-byte output file: %s", S5M2_SRO_OUTPUT_SIZE, path);
-        g_free(pixels);
-        return;
-    }
-    s->sro_output = (uint8_t *)pixels;
 }
 
 /* V3.7 waits for each unit's idle state before handing a slot back to
@@ -7341,7 +7381,9 @@ static void s5m2_machine_finalize(Object *obj)
                 g_clear_pointer(&sro->raw[ch], g_bytes_unref);
             }
         }
-        g_free(s->sro_output);
+        for (unsigned i = 0; i < ARRAY_SIZE(s->sro_output); i++) {
+            g_free(s->sro_output[i]);
+        }
         for (unsigned pipe = 0; pipe < ARRAY_SIZE(s->r2y); pipe++) {
             qemu_unregister_reset(s5m2_isp_trigger_reset, &s->r2y[pipe]);
         }
