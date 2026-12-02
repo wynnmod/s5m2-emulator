@@ -66,6 +66,7 @@ PY
 
 | 目的 | 入口 |
 | --- | --- |
+| 从原厂 Loader1 启动四个核心并进入相机菜单 | [原厂 Loader1 启动验证](docs/stock-loader1-boot.md) |
 | 用原厂菜单安装 V3.7 并从目标 NAND 重启 | [V3.6 升级流程](emulator/README.md#用原厂菜单从-v36-升级到-v37) |
 | 换 NAND 或 RTOS、观察运行状态、保存屏幕 | [固件验证与运行观测](docs/firmware-testing.md) |
 | 构建、定位源码、跑硬件或菜单回归 | [模拟器开发手册](emulator/README.md) |

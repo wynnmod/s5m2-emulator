@@ -155,6 +155,11 @@ def collect_blocks(update, components, *, loader1_boot=False):
     # needs this component on the medium at its update-directory address.
     cache = Path(os.environ.get("S5M2_PLAIN_CACHE",
                                 ROOT / "work" / "nand" / "plain"))
+    if loader1_boot:
+        if entries[1]["name"] != "loader1":
+            raise ValueError("expected the V3.7 Loader1 boot partition")
+        # QEMU starts from this partition in SRAM, before it can access NAND.
+        load_partition(update, entries[1], cache)
     component = components / "06_compress_pr.bin"
     if not component.is_file():
         payload = load_partition(update, entries[6], cache)
@@ -235,7 +240,7 @@ def main():
                         help="directory for the boot component 06_compress_pr.bin")
     parser.add_argument("output", type=Path, help="new raw NAND image to create")
     parser.add_argument("--loader1-boot", action="store_true",
-                        help="use the V3.7 installer partition layout, DDR settings partition and on-media RTOS payload")
+                        help="cache the original Loader1 and build NAND with the V3.7 installer layout and RTOS payload")
     args = parser.parse_args()
     try:
         blocks = collect_blocks(args.update, args.components, loader1_boot=args.loader1_boot)
