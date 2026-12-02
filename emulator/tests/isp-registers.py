@@ -231,6 +231,37 @@ def check_sro(q, qmp):
         assert q(f'readl {base + pwch0 + enable:#x}') == 0
 
 
+def check_ltm(q, qmp):
+    first, second, broadcast = 0x16240000, 0x16242000, 0x16244000
+    for base in (first, second):
+        assert q(f'readl {base + 0x808:#x}') == 2
+
+    q(f'writeq {second + 0x870:#x} 0x5f95c4000')
+    q(f'writeq {second + 0x878:#x} 0x5fc6b1000')
+    q(f'writel {second + 0x8c0:#x} 0x3200')
+    q(f'writel {second + 0x818:#x} 0x12320001')
+    q(f'writel {second + 0x81c:#x} 0xffffffff')
+    assert q(f'readq {first + 0x870:#x}') == 0
+    assert q(f'readq {second + 0x870:#x}') == 0x5f95c4000
+    assert q(f'readq {second + 0x878:#x}') == 0x5fc6b1000
+    assert q(f'readl {second + 0x8c0:#x}') == 0x3200
+    assert q(f'readl {second + 0x818:#x}') == 0x12320001
+    assert q(f'readl {second + 0x81c:#x}') == 0
+    q(f'writel {broadcast + 0x838:#x} 0x31b')
+    for base in (first, second):
+        assert q(f'readl {base + 0x838:#x}') == 0x31b
+
+    qmp('system_reset')
+    deadline = time.monotonic() + 5
+    while q(f'readq {second + 0x870:#x}') and time.monotonic() < deadline:
+        time.sleep(.02)
+    for base in (first, second):
+        assert q(f'readq {base + 0x870:#x}') == 0
+        assert q(f'readl {base + 0x818:#x}') == 0
+        assert q(f'readl {base + 0x838:#x}') == 0
+        assert q(f'readl {base + 0x808:#x}') == 2
+
+
 def configure_sro_reader(q, source, channel, lines, *, read_x=0, read_width=0xc3c):
     bus = source * 2
     reader = 0x16651000 + channel * 0x400
@@ -609,6 +640,7 @@ def main():
             check_sensor_p2m(q, qmp)
             check_r2y(q, qmp)
             check_sro(q, qmp)
+            check_ltm(q, qmp)
             check_sro_prch(q, qmp)
             for slot in range(8):
                 reg = 0x16641000 + slot * 0x400

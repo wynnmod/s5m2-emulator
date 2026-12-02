@@ -1777,6 +1777,18 @@ typedef struct S5M2IspTriggers {
     struct S5M2MachineState *sro_machine;
 } S5M2IspTriggers;
 
+#define S5M2_LTM_STRIDE 0x2000
+#define S5M2_LTM_AKICK_TRIGGER 0x008
+#define S5M2_LTM_MAP_TRIGGER 0x408
+#define S5M2_LTM_MAIN_TRIGGER 0x808
+#define S5M2_LTM_INT_ENABLE 0x818
+#define S5M2_LTM_INT_FLAG 0x81c
+
+typedef struct S5M2Ltm {
+    MemoryRegion mmio;
+    uint32_t regs[S5M2_ISP_PIPES][0x1000 / 4];
+} S5M2Ltm;
+
 #define S5M2_TDNR_STRIDE 0x1000
 #define S5M2_TDNR_TRIGGER 0x004
 #define S5M2_TDNR_INT_ENABLE 0x00c
@@ -2228,7 +2240,7 @@ typedef struct S5M2MachineState {
     MemoryRegion iefw_sram;
     S5M2ZoomWritePorts zoom_ports;
     S5M2Tdnr tdnr;
-    S5M2IspTriggers ltm;
+    S5M2Ltm ltm;
     S5M2IspTriggers b2r;
     S5M2IspTriggers b2b;
     S5M2IspTriggers sro;
@@ -5296,6 +5308,58 @@ static void s5m2_isp_trigger_reset(void *opaque)
     }
 }
 
+static uint64_t s5m2_ltm_read(void *opaque, hwaddr off, unsigned size)
+{
+    S5M2Ltm *ltm = opaque;
+    unsigned pipe = off / S5M2_LTM_STRIDE;
+    unsigned reg = off % S5M2_LTM_STRIDE;
+
+    return pipe < S5M2_ISP_PIPES && reg < sizeof(ltm->regs[0]) ?
+           ltm->regs[pipe][reg / 4] : 0;
+}
+
+static void s5m2_ltm_write(void *opaque, hwaddr off, uint64_t value, unsigned size)
+{
+    S5M2Ltm *ltm = opaque;
+    unsigned pipe = off / S5M2_LTM_STRIDE;
+    unsigned reg = off % S5M2_LTM_STRIDE;
+
+    if (reg >= sizeof(ltm->regs[0])) {
+        return;
+    }
+    if (reg == S5M2_LTM_AKICK_TRIGGER || reg == S5M2_LTM_MAP_TRIGGER ||
+        reg == S5M2_LTM_MAIN_TRIGGER) {
+        value = deposit32(value, 0, 2, (value & 3) == 1 ? 1 : 2);
+    }
+    for (unsigned i = 0; i < S5M2_ISP_PIPES; i++) {
+        if (pipe == i || pipe == S5M2_ISP_PIPES) {
+            uint32_t *slot = &ltm->regs[i][reg / 4];
+
+            *slot = reg == S5M2_LTM_INT_FLAG ? *slot & ~(uint32_t)value : value;
+        }
+    }
+}
+
+static const MemoryRegionOps s5m2_ltm_ops = {
+    .read = s5m2_ltm_read,
+    .write = s5m2_ltm_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void s5m2_ltm_reset(void *opaque)
+{
+    S5M2Ltm *ltm = opaque;
+
+    memset(ltm->regs, 0, sizeof(ltm->regs));
+    for (unsigned i = 0; i < S5M2_ISP_PIPES; i++) {
+        ltm->regs[i][S5M2_LTM_AKICK_TRIGGER / 4] = 2;
+        ltm->regs[i][S5M2_LTM_MAP_TRIGGER / 4] = 2;
+        ltm->regs[i][S5M2_LTM_MAIN_TRIGGER / 4] = 2;
+    }
+}
+
 static void s5m2_tdnr_irq(S5M2Tdnr *tdnr, unsigned pipe)
 {
     uint32_t *r = tdnr->regs[pipe];
@@ -5751,7 +5815,6 @@ static void s5m2_create_isp_pipeline(S5M2MachineState *s, MemoryRegion *sysmem)
         0x3800, 0x4000, 0x4800, 0x5000, 0x5800, 0x6000, 0x6800,
         0x7000, 0x7100, 0x7200, 0x7300,
     };
-    static const unsigned ltm[] = { 0x008, 0x408, 0x808 };
     static const unsigned b2r[] = { 0x004, 0x800, 0xa80, 0xc00 };
     /* IM_R2Y_Akick_Stop (+4) and IM_R2Y_Stop (+0x1100 and +0x1200)
      * poll bits 1:0. Pipe 0 also reads 2 in those bits in the camera dump. */
@@ -5782,9 +5845,10 @@ static void s5m2_create_isp_pipeline(S5M2MachineState *s, MemoryRegion *sysmem)
     memory_region_add_subregion(sysmem, 0x162c0000, &s->tdnr.mmio);
     s5m2_tdnr_load_frames(s, sysmem);
     qemu_register_reset(s5m2_tdnr_reset, &s->tdnr);
-    s5m2_create_isp_triggers(s, &s->ltm, sysmem, "s5m2.ltm",
-                             0x16240000, 0x2000, true,
-                             ltm, ARRAY_SIZE(ltm));
+    memory_region_init_io(&s->ltm.mmio, OBJECT(s), &s5m2_ltm_ops, &s->ltm,
+                          "s5m2.ltm", (S5M2_ISP_PIPES + 1) * S5M2_LTM_STRIDE);
+    memory_region_add_subregion(sysmem, 0x16240000, &s->ltm.mmio);
+    qemu_register_reset(s5m2_ltm_reset, &s->ltm);
     s5m2_create_isp_triggers(s, &s->b2r, sysmem, "s5m2.b2r",
                              0x16220000, 0x1000, true,
                              b2r, ARRAY_SIZE(b2r));
