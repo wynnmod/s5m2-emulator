@@ -445,6 +445,13 @@ static const uint32_t s5m2_rtos_tramp[] = {
 #define S5M2_SSG_DELAY_TRIGGER 0x6400
 #define S5M2_SSG_DELAY_STRIDE  0x20
 #define S5M2_SSG_DELAY_CHANNELS 32
+#define S5M2_SSG_COUNTER_ENABLE  0x6210
+#define S5M2_SSG_COUNTER_STATUS  0x6290
+#define S5M2_SSG_COUNTER_TRIGGER 0x6900
+#define S5M2_SSG_COUNTER_LIMIT   0x6904
+#define S5M2_SSG_COUNTER_CLEAR   0x6910
+#define S5M2_SSG_COUNTER_INTID   0xa6
+#define S5M2_SSG_COUNTER_HZ      27000000
 #define S5M2_PAYLOAD_SOURCE  0x42D0E0000ULL
 #define S5M2_PAYLOAD_DEST    0x41CA36000ULL
 #define S5M2_PAYLOAD_OFFSET  0x800
@@ -1667,6 +1674,15 @@ typedef struct S5M2SensorBank {
     uint32_t regs[S5M2_SSG_MAX_CHANNELS * S5M2_SSG_MAX_STRIDE / sizeof(uint32_t)];
 } S5M2SensorBank;
 
+typedef struct S5M2SsgCounter {
+    QEMUTimer timer;
+    qemu_irq irq;
+    uint32_t limit;
+    uint32_t enable;
+    uint32_t status;
+    bool running;
+} S5M2SsgCounter;
+
 #define S5M2_SEN_PWCH_BASE    0x16007000
 #define S5M2_SEN_PWCH_STRIDE  0x100
 #define S5M2_SEN_PWCH_IRQ     0x20
@@ -2139,6 +2155,7 @@ typedef struct S5M2MachineState {
     S5M2ImageSpi image_spi;
     S5M2Shutter shutter;
     S5M2SensorBank sensor_banks[8];
+    S5M2SsgCounter ssg_counter;
     S5M2SensorP2M sensor_p2m;
     S5M2SensorWrite sensor_write;
     S5M2Statistics statistics;
@@ -4360,6 +4377,79 @@ static uint32_t s5m2_ssg_trigger_state(uint32_t command)
     return (command & 3) == 1 ? 1 : 2;
 }
 
+static void s5m2_ssg_counter_set_irq(S5M2SsgCounter *counter)
+{
+    qemu_set_irq(counter->irq, (counter->status & counter->enable & 1) != 0);
+}
+
+static void s5m2_ssg_counter_expire(void *opaque)
+{
+    S5M2SsgCounter *counter = opaque;
+
+    counter->running = false;
+    counter->status |= 1;
+    s5m2_ssg_counter_set_irq(counter);
+}
+
+static void s5m2_ssg_counter_arm(S5M2SsgCounter *counter)
+{
+    uint64_t cycles = MAX(counter->limit, 1);
+    int64_t delay = DIV_ROUND_UP(cycles * NANOSECONDS_PER_SECOND,
+                                 S5M2_SSG_COUNTER_HZ);
+
+    counter->running = true;
+    timer_mod(&counter->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + delay);
+}
+
+static void s5m2_ssg_counter_reset(void *opaque)
+{
+    S5M2SsgCounter *counter = opaque;
+
+    timer_del(&counter->timer);
+    counter->limit = 0;
+    counter->enable = 0;
+    counter->status = 0;
+    counter->running = false;
+    s5m2_ssg_counter_set_irq(counter);
+}
+
+/* V3.7 writes a 27 MHz compare count to 0x0d156904. The general-counter
+ * ISR reads and acknowledges bit 0 at 0x0d156290 before calling the SG driver. */
+static bool s5m2_ssg_counter_write(S5M2SsgCounter *counter, hwaddr off,
+                                  uint32_t value)
+{
+    switch (off) {
+    case S5M2_SSG_COUNTER_ENABLE:
+        counter->enable = value;
+        s5m2_ssg_counter_set_irq(counter);
+        return true;
+    case S5M2_SSG_COUNTER_STATUS:
+        counter->status &= ~value;
+        s5m2_ssg_counter_set_irq(counter);
+        return true;
+    case S5M2_SSG_COUNTER_LIMIT:
+        counter->limit = value;
+        return true;
+    case S5M2_SSG_COUNTER_TRIGGER:
+        if (value & 1) {
+            if (!counter->running) {
+                s5m2_ssg_counter_arm(counter);
+            }
+        } else {
+            timer_del(&counter->timer);
+            counter->running = false;
+        }
+        return true;
+    case S5M2_SSG_COUNTER_CLEAR:
+        if ((value & 1) && counter->running) {
+            s5m2_ssg_counter_arm(counter);
+        }
+        return true;
+    default:
+        return false;
+    }
+}
+
 static uint64_t s5m2_ssg_read(void *opaque, hwaddr offset, unsigned size)
 {
     S5M2SensorBank *bank = opaque;
@@ -5217,6 +5307,14 @@ static void s5m2_create_sensor_banks(S5M2MachineState *s, MemoryRegion *sysmem)
     S5M2SensorTiming *timing = &s->sensor_timing;
 
     if (getenv("S5M2_SENSOR_SYNC")) {
+        S5M2SsgCounter *counter = &s->ssg_counter;
+
+        counter->irq = qemu_allocate_irq(s5m2_rtos_peripheral_irq, s,
+                                         S5M2_SSG_COUNTER_INTID - S5M2_GIC_INTERNAL);
+        timer_init_ns(&counter->timer, QEMU_CLOCK_VIRTUAL,
+                      s5m2_ssg_counter_expire, counter);
+        qemu_register_reset(s5m2_ssg_counter_reset, counter);
+
         s5m2_create_sensor_rx(&s->sensor_rx, OBJECT(s), sysmem,
                               s5m2_sensor_link_changed, timing);
         s5m2_image_spi_init(&s->image_spi, OBJECT(s), sysmem, MACHINE(s)->ram,
@@ -5399,8 +5497,23 @@ static const MemoryRegionOps s5m2_lens_gpio_ops = {
 static uint64_t s5m2_doorbell_read(void *opaque, hwaddr off, unsigned size)
 {
     S5M2MachineState *ms = opaque;
+    S5M2SsgCounter *counter = &ms->ssg_counter;
     uint64_t v = 0;
 
+    if (counter->irq && size == 4) {
+        switch (off) {
+        case S5M2_SSG_COUNTER_ENABLE:
+            return counter->enable;
+        case S5M2_SSG_COUNTER_STATUS:
+            return counter->status;
+        case S5M2_SSG_COUNTER_LIMIT:
+            return counter->limit;
+        case S5M2_SSG_COUNTER_TRIGGER:
+            return counter->running ? 3 : 0;
+        case S5M2_SSG_COUNTER_CLEAR:
+            return 0;
+        }
+    }
     memcpy(&v, s5m2_doorbell_ram + off, size);
     if (ms->camera_key_inputs) {
         switch (off) {
@@ -5465,6 +5578,10 @@ static void s5m2_doorbell_write(void *opaque, hwaddr off, uint64_t val, unsigned
 {
     S5M2MachineState *ms = opaque;
 
+    if (ms->ssg_counter.irq && size == 4 &&
+        s5m2_ssg_counter_write(&ms->ssg_counter, off, val)) {
+        return;
+    }
     s5m2_shutter_gpio_write(&ms->shutter, off, val, size);
     memcpy(s5m2_doorbell_ram + off, &val, size);
 

@@ -364,6 +364,44 @@ def check_independent_sg(q):
     assert q(f'readl {sg_flags:#x}') == 1, 'SG0 skipped its restart deadline'
 
 
+def check_ssg_counter(q, qmp):
+    trigger, compare, clear = 0x0d156900, 0x0d156904, 0x0d156910
+    enable, status = 0x0d156210, 0x0d156290
+    pending, irq = 0x0d000214, 1 << (0xa6 % 32)
+    delay = 2_000_000
+
+    q(f'writel {compare:#x} 54000')
+    q(f'writel {trigger:#x} 1')
+    assert q(f'readl {trigger:#x}') == 3
+    q(f'clock_step {delay - 1}')
+    assert q(f'readl {status:#x}') == 0
+    q('clock_step 1')
+    assert q(f'readl {trigger:#x}') == 0
+    assert q(f'readl {status:#x}') == 1 and not q(f'readl {pending:#x}') & irq
+    q(f'writel {enable:#x} 1')
+    assert q(f'readl {pending:#x}') & irq
+    q(f'writel {status:#x} 1')
+    assert q(f'readl {status:#x}') == 0 and not q(f'readl {pending:#x}') & irq
+
+    q(f'writel {trigger:#x} 1')
+    q(f'clock_step {delay // 2}')
+    q(f'writel {clear:#x} 1')
+    q(f'clock_step {delay - 1}')
+    assert q(f'readl {status:#x}') == 0
+    q('clock_step 1')
+    assert q(f'readl {status:#x}') == 1
+
+    q(f'writel {status:#x} 1')
+    q(f'writel {trigger:#x} 1')
+    q(f'writel {trigger:#x} 0')
+    q(f'clock_step {delay}')
+    assert q(f'readl {status:#x}') == 0
+    q(f'writel {trigger:#x} 1')
+    qmp('system_reset')
+    q(f'clock_step {delay}')
+    assert all(q(f'readl {reg:#x}') == 0 for reg in (enable, status, trigger, compare))
+
+
 def check_still_dma(q, qmp, directory):
     pitch, height, width = 0xe00, 1344, 2008
     length = pitch * height
@@ -428,6 +466,9 @@ def main():
             check_independent_sg(q)
         with machine(executable, directory, env) as (q, qmp):
             qmp('cont')
+            check_ssg_counter(q, qmp)
+        with machine(executable, directory, env) as (q, qmp):
+            qmp('cont')
             check_sensor_link(q, qmp)
         for settings, has_input in ((env, False), (replay, True)):
             with machine(executable, directory, settings) as (q, qmp):
@@ -473,7 +514,7 @@ def main():
         with machine(executable, directory, dict(env, S5M2_TDNR_FRAMES=tmp)) as (q, qmp):
             qmp('cont')
             check_still_dma(q, qmp, directory)
-    print('PASS: independent SG clocks, VMI scan positions on GIC 181, four TDNR layouts, exact DMA, queues, GIC 206/207, reset and bounds')
+    print('PASS: SG clocks, SSG counter, VMI scan positions, four TDNR layouts, exact DMA, interrupts, reset and bounds')
 
 
 if __name__ == '__main__':
