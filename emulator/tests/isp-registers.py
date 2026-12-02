@@ -372,6 +372,35 @@ def check_sro_pwch(executable, directory):
         for address in (dest - 1, dest + row_bytes, dest + pitch * lines):
             assert q(f'readb {address:#x}') == 0x91
 
+        akick, akick_enable, akick_flags = 0x1610f804, 0x1610f810, 0x1610f814
+        for reader in prch:
+            q(f'writel {reader:#x} 2')
+        q('writel 0x1610fc04 2012')
+        q(f'writeb {dest:#x} 0x91')
+        for reader in prch:
+            q(f'writel {reader:#x} 1')
+        assert transfers() == (0, 0)
+        assert q(f'readl {akick_flags:#x}') == 0
+        assert q(f'readb {dest:#x}') == 0x91
+        q(f'writel {akick:#x} 1')
+        assert transfers() == (1, 1)
+        assert q(f'readb {dest:#x}') == 0
+        assert q(f'readl {akick_flags:#x}') == 0x21
+        for writer in pwch:
+            q(f'writel {writer + 0x20:#x} 1')
+        assert not q('readl 0xd000214') & irq
+        q(f'writel {akick_enable:#x} 0x21')
+        assert q('readl 0xd000214') & irq
+        q(f'writel {akick_flags:#x} 1')
+        assert q(f'readl {akick_flags:#x}') == 0x20
+        assert q('readl 0xd000214') & irq
+        q(f'writel {akick_enable:#x} 0')
+        assert not q('readl 0xd000214') & irq
+        q(f'writel {akick_enable:#x} 0x20')
+        assert q('readl 0xd000214') & irq
+        q(f'writel {akick_flags:#x} 0x20')
+        assert not q('readl 0xd000214') & irq
+
         for reader in prch:
             q(f'writel {reader:#x} 2')
         end = 0x423700000

@@ -1714,7 +1714,11 @@ typedef struct S5M2RszBank {
 #define S5M2_SRO_PG_BASE 0x100
 #define S5M2_SRO_AKICK_BASE 0x7800
 #define S5M2_SRO_AKICK_TRIGGER (S5M2_SRO_AKICK_BASE + 0x04)
+#define S5M2_SRO_AKICK_INT_ENABLE (S5M2_SRO_AKICK_BASE + 0x10)
 #define S5M2_SRO_AKICK_INT_FLAG (S5M2_SRO_AKICK_BASE + 0x14)
+#define S5M2_SRO_AKICK_LINES (S5M2_SRO_AKICK_BASE + 0x404)
+#define S5M2_SRO_AKICK_START BIT(0)
+#define S5M2_SRO_AKICK_END BIT(5)
 #define S5M2_SRO_P2M_BASE 0x3c00
 #define S5M2_SRO_PWCH_BASE 0x3e00
 #define S5M2_SRO_PWCH_STRIDE 0x100
@@ -1745,6 +1749,8 @@ typedef struct S5M2SroRegisters {
     GBytes *raw[S5M2_SRO_RAW_CHANNELS];
     bool written;
 } S5M2SroRegisters;
+
+#define SRO_AKICK_REG(sro, offset) ((sro)->akick[((offset) - S5M2_SRO_AKICK_BASE) / 4])
 
 typedef struct S5M2IspTriggers {
     MemoryRegion mmio;
@@ -4933,7 +4939,8 @@ static void s5m2_sro_irq(S5M2MachineState *s, unsigned pipe)
 {
     static const unsigned intids[] = { 187, 190 };
     S5M2SroRegisters *sro = &s->sro_registers[pipe];
-    uint32_t pending = 0;
+    uint32_t pending = SRO_AKICK_REG(sro, S5M2_SRO_AKICK_INT_ENABLE) &
+                       SRO_AKICK_REG(sro, S5M2_SRO_AKICK_INT_FLAG);
 
     for (unsigned channel = 0; channel < ARRAY_SIZE(sro->prch); channel++) {
         const uint32_t *prch = sro->prch[channel];
@@ -5032,8 +5039,11 @@ static void s5m2_sro_write_raw(S5M2IspTriggers *block, unsigned pipe)
     unsigned pitch = SEN_RAW_BUS_PITCH;
     unsigned row_bytes = S5M2_SRO_OUTPUT_ROW_BYTES;
     uint64_t span = (uint64_t)(S5M2_SRO_OUTPUT_LINES - 1) * pitch + row_bytes;
+    bool akick_running = (SRO_AKICK_REG(sro, S5M2_SRO_AKICK_TRIGGER) & 3) == 1;
+    uint32_t akick_lines = SRO_AKICK_REG(sro, S5M2_SRO_AKICK_LINES);
 
-    if (!s->sro_output || sro->written) {
+    if (!s->sro_output || sro->written ||
+        (akick_lines && (!akick_running || akick_lines != SEN_RAW_LINES))) {
         return;
     }
     for (unsigned channel = 0; channel < S5M2_SRO_RAW_CHANNELS; channel++) {
@@ -5083,6 +5093,10 @@ static void s5m2_sro_write_raw(S5M2IspTriggers *block, unsigned pipe)
     sro->written = true;
     for (unsigned channel = 0; channel < S5M2_SRO_RAW_CHANNELS; channel++) {
         sro->pwch[channel][S5M2_SRO_PWCH_INT_FLAG / 4] |= S5M2_SRO_PWCH_DONE;
+    }
+    if (akick_running) {
+        SRO_AKICK_REG(sro, S5M2_SRO_AKICK_INT_FLAG) |=
+            S5M2_SRO_AKICK_START | S5M2_SRO_AKICK_END;
     }
     s5m2_sro_irq(s, pipe);
 }
@@ -5137,8 +5151,13 @@ static void s5m2_isp_trigger_write(void *opaque, hwaddr off, uint64_t value,
                 if (slot) {
                     *slot = clear ? *slot & ~(uint32_t)value : value;
                     if ((prch && (clear || prch_reg == S5M2_SRO_PRCH_INT_ENABLE)) ||
-                        (pwch && (clear || pwch_reg == S5M2_SRO_PWCH_INT_ENABLE))) {
+                        (pwch && (clear || pwch_reg == S5M2_SRO_PWCH_INT_ENABLE)) ||
+                        reg == S5M2_SRO_AKICK_INT_ENABLE ||
+                        reg == S5M2_SRO_AKICK_INT_FLAG) {
                         s5m2_sro_irq(block->sro_machine, j);
+                    }
+                    if (reg == S5M2_SRO_AKICK_TRIGGER && (value & 3) == 1) {
+                        s5m2_sro_write_raw(block, j);
                     }
                 }
             }
