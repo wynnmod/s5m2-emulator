@@ -14,10 +14,10 @@ S5M2_PLAIN_CACHE=work/nand/plain python3 emulator/tools/v37-nand.py --loader1-bo
   firmware/S5m2_V37.bin work/dec/all work/stock-fidelity/v37-loader1.raw
 ```
 
-生成的镜像位于 `work/stock-fidelity/v37-loader1.raw`，Loader1 位于 `work/nand/plain/loader1.bin`。首次使用时，另行提供真机 SRAM 快照，用于读取副控制器应答缓存。本次验证使用从 `0x08400000` 开始的 4 KiB 快照，其中包含五条应答记录及其数据。将快照放在下例指定的路径，或将 `MICON_SRAM` 改为自己的样本路径。`work/` 已由 Git 忽略。
+生成的镜像位于 `work/stock-fidelity/v37-loader1.raw`，Loader1 位于 `work/nand/plain/loader1.bin`。验证器从随库的 4 KiB 真机 SRAM 快照读取五条副控制器应答记录及其数据。快照的起始地址为 `0x08400000`。在其他机器上复现这条 Loader1 启动链也需要同一份快照。检出这个模拟器子模块提交即可获得 `artifacts/ram/s5m2_sram_08400000.bin`，单独打包运行环境时须一并包含该文件。
 
 ```sh
-MICON_SRAM=work/stock-fidelity/sram_08400000.bin
+MICON_SRAM=artifacts/ram/s5m2_sram_08400000.bin
 python3 emulator/tests/stock-boot.py --loader1-only --loader1-control \
   --loader1-ddr --require-handoff --loader1-seconds 20 --menu --observe \
   --nand work/stock-fidelity/v37-loader1.raw \
