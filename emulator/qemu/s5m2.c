@@ -55,6 +55,7 @@
 #include "target/arm/cpu.h"
 #include "target/arm/cpu-qom.h"
 #include "target/arm/gtimer.h"
+#include <zlib.h>
 
 /* ---- device tree constants -------------------------------------------- */
 #define S5M2_PROBE_BASE      0x0E000000ULL
@@ -66,6 +67,11 @@
  * 但 U-Boot 把 rfs1/rfs2 放在 0x4_012A0000 / 0x4_016A0000，内核的 slram
  * 驱动要能读到它们。真实板子上这块也是物理内存。 */
 #define S5M2_RTOS_BASE       0x40F926000ULL   /* storage table entry 0     */
+#define S5M2_RTOS_V37_SIZE    0x1A5200
+#define S5M2_RTOS_MAILBOX     0x08400200ULL
+#define S5M2_SD_BUNDLE_ADDR   0x406000000ULL
+#define S5M2_SD_BUNDLE_LIMIT  0x6000000U
+#define S5M2_SD_BUNDLE_HEADER 0x200U
 /* RTOS 在 MMU 关闭阶段 VA=PA，所以它访问的 0x1_xxx 必须是真内存 */
 #define S5M2_RTOS_HIRAM      0x100000000ULL   /* 0x1_00000000：覆盖 RTOS 用到的全部 0x1_xxx */
 #define S5M2_RTOS_HIRAM_SIZE 0x20000000ULL   /* 512 MiB */
@@ -555,7 +561,8 @@ static void s5m2_uart_update_irqs(S5M2UsioUartState *s)
     /* The DTB wires level-high IRQs. RX stays asserted until the guest
      * drains the FIFO, and TX stays asserted while its ready IRQ is enabled. */
     if (s->index == S5M2_MICON_UART ||
-        (s->index == S5M2_RTOS_UART && getenv("S5M2_RTOS"))) {
+        (s->index == S5M2_RTOS_UART &&
+         (getenv("S5M2_RTOS") || getenv("S5M2_RTOS_SD_BOOT")))) {
         /* The RTOS UART handlers acknowledge Group 1 interrupts. */
         if (rx) {
             s5m2_rtos_irq_group1(S5M2_UART_IRQ_RX + s->index +
@@ -1728,6 +1735,9 @@ typedef struct S5M2BisSpi {
 typedef struct S5M2MachineState {
     MachineState parent_obj;
     struct arm_boot_info boot;
+    QEMUTimer sd_boot_poll;
+    QEMUTimer *sd_rtos_start;
+    int rtos_delay_ms;
     GICv3State gic;
     MemoryRegion gic_redist[4];
     SDBus *sd_bus[2];
@@ -1748,6 +1758,7 @@ typedef struct S5M2MachineState {
     uint8_t *nand_raw;
     int nand_fd;
     bool nand_writeback;
+    bool nand_from_sd;
     Notifier nand_close;
     uint32_t nand_regs[S5M2_NAND_CMD_SIZE / sizeof(uint32_t)];
     uint32_t nand_status_ptr;
@@ -2811,8 +2822,12 @@ static void s5m2_close_nand(Notifier *notifier, void *opaque)
         qemu_msync(s->nand_raw, S5M2_NAND_RAW_SIZE, s->nand_fd) < 0) {
         error_report("s5m2: cannot flush raw NAND: %s", strerror(errno));
     }
-    munmap(s->nand_raw, S5M2_NAND_RAW_SIZE);
-    close(s->nand_fd);
+    if (s->nand_from_sd) {
+        g_free(s->nand_raw);
+    } else {
+        munmap(s->nand_raw, S5M2_NAND_RAW_SIZE);
+        close(s->nand_fd);
+    }
     s->nand_raw = NULL;
 }
 
@@ -4535,19 +4550,31 @@ static void s5m2_create_sensor_banks(S5M2MachineState *s, MemoryRegion *sysmem)
     }
 }
 
+static const char s5m2_v37_app_sha256[] =
+    "674d5c8fe928b413655d4014e9f62bd4fdaa32c8dc6746c7ffa5c6c1b2a2c622";
+
+static void s5m2_write_rtos_descriptor(S5M2MachineState *s, size_t offset,
+                                      uint32_t unpacked, uint32_t packed)
+{
+    uint8_t *descriptor = memory_region_get_ram_ptr(&s->lowram);
+
+    descriptor += offset;
+    stl_le_p(descriptor, unpacked);
+    stl_le_p(descriptor + 4, packed);
+    descriptor[8] = 0; /* The RTOS must decompress the payload. */
+}
+
 static void s5m2_stage_rtos_payload(S5M2MachineState *s, const char *path,
                                     bool raw_block)
 {
     MachineState *machine = MACHINE(s);
-    uint8_t *descriptor = memory_region_get_ram_ptr(&s->lowram);
     const uint8_t *payload;
     g_autofree char *checksum = NULL;
     FILE *input;
     size_t size = S5M2_PAYLOAD_SIZE;
     size_t unpacked_size = S5M2_PAYLOAD_UNPACKED_SIZE;
     size_t descriptor_offset = S5M2_PAYLOAD_DESCRIPTOR;
-    const char *stock_hash =
-        "674d5c8fe928b413655d4014e9f62bd4fdaa32c8dc6746c7ffa5c6c1b2a2c622";
+    const char *stock_hash = s5m2_v37_app_sha256;
     long offset = 0;
 
     input = fopen(path, "rb");
@@ -4615,10 +4642,7 @@ static void s5m2_stage_rtos_payload(S5M2MachineState *s, const char *path,
 
     memory_region_add_subregion_overlap(get_system_memory(), S5M2_PAYLOAD_SOURCE,
                                         &s->rtos_payload, 1);
-    descriptor += descriptor_offset;
-    stl_le_p(descriptor, unpacked_size);
-    stl_le_p(descriptor + 4, size);
-    descriptor[8] = 0; /* The RTOS must decompress the payload. */
+    s5m2_write_rtos_descriptor(s, descriptor_offset, unpacked_size, size);
     info_report("s5m2: staged RTOS LZ4 payload from %s", path);
     if (raw_block) {
         info_report("s5m2: custom RTOS block SHA-256 %s", checksum);
@@ -5058,10 +5082,176 @@ static void s5m2_add_ram_tail(MachineState *machine, MemoryRegion *region,
     }
 }
 
+/* Apply the same virtual board compatibility adjustments to either source. */
+static void s5m2_rtos_boot_fixups(MachineState *machine)
+{
+    uint8_t *ram = memory_region_get_ram_ptr(machine->ram);
+    uint8_t *base = ram + (S5M2_RTOS_BASE - S5M2_RAM_BASE);
+
+    if (getenv("S5M2_RTOS_NOPSTART")) {
+        stl_le_p(base + 0x10, 0xD503201F);
+        info_report("s5m2: RTOS 0x40F926010 -> nop");
+    }
+    if (getenv("S5M2_RTOS_L2FIX")) {
+        uint8_t *alias = NULL;
+
+        if (getenv("S5M2_RTOS_HIRAM")) {
+            alias = (uint8_t *)memory_region_get_ram_ptr(&s5m2_hiram)
+                    + (S5M2_RTOS_VAHI - S5M2_RTOS_HIRAM);
+        }
+        if (getenv("S5M2_RTOS_NOSHALT")) {
+            stl_le_p(base + 0x11fd0, 0xD503201F);
+            if (alias) {
+                stl_le_p(alias + 0x11fd0, 0xD503201F);
+            }
+        }
+
+        /* Clear UXN without changing the descriptor type. */
+        stl_le_p(base + 0x32c, 0xF2E00004);
+        stl_le_p(base + 0x364, 0xF2E00004);
+        if (alias) {
+            stl_le_p(alias + 0x32c, 0xF2E00004);
+            stl_le_p(alias + 0x364, 0xF2E00004);
+        }
+        info_report("s5m2: RTOS L2 descriptor UXN cleared");
+    }
+}
+
+static void s5m2_sd_start_linux(CPUState *cpu, run_on_cpu_data data)
+{
+    S5M2MachineState *s = data.host_ptr;
+
+    /* The SD stage parked on this CPU. Restore the regular Linux boot ABI
+     * within the CPU's own execution context. */
+    cpu_reset(cpu);
+    arm_emulate_firmware_reset(cpu, 2);
+    cpu_set_pc(cpu, s->boot.loader_start);
+    arm_rebuild_hflags(&ARM_CPU(cpu)->env);
+    ARM_CPU(cpu)->power_state = PSCI_ON;
+    cpu->halted = 0;
+    timer_mod(s->sd_rtos_start,
+              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + s->rtos_delay_ms);
+    info_report("s5m2: SD loaded both RTOS components; starting Linux and scheduling RTOS cores");
+}
+
+static bool s5m2_sd_digest_matches(const uint8_t *bytes, size_t size,
+                                  const uint8_t *expected)
+{
+    GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
+    uint8_t digest[32];
+    size_t digest_size = sizeof(digest);
+    bool matches;
+
+    g_checksum_update(checksum, bytes, size);
+    g_checksum_get_digest(checksum, digest, &digest_size);
+    matches = !memcmp(digest, expected, sizeof(digest));
+    g_checksum_free(checksum);
+    return matches;
+}
+
+/* The guest has already read the entire R.BIN through the emulated SD slot.
+ * Inflate its runtime-media image into the existing NAND device's backing. */
+static size_t s5m2_open_sd_bundle(S5M2MachineState *s, const uint8_t *bundle,
+                                 const uint8_t *base, const uint8_t *app)
+{
+    uint32_t total = ldl_le_p(bundle + 8);
+    uint32_t base_size = ldl_le_p(bundle + 12);
+    uint32_t app_size = ldl_le_p(bundle + 16);
+    uint32_t nand_size = ldl_le_p(bundle + 20);
+    const uint8_t *packed_nand;
+    g_autofree uint8_t *nand = NULL;
+    uLongf size = S5M2_NAND_RAW_SIZE;
+    uLong input_size = nand_size;
+
+    if (memcmp(bundle, "S5RTOS01", 8) || total > S5M2_SD_BUNDLE_LIMIT ||
+        base_size != S5M2_RTOS_V37_SIZE || !app_size ||
+        app_size > S5M2_PAYLOAD_MAX_SIZE || !nand_size ||
+        S5M2_SD_BUNDLE_HEADER + (uint64_t)base_size + app_size + nand_size != total) {
+        error_report("s5m2: invalid full SD RTOS bundle header");
+        return 0;
+    }
+    if (!s5m2_sd_digest_matches(base, base_size, bundle + 24) ||
+        !s5m2_sd_digest_matches(app, app_size, bundle + 56)) {
+        error_report("s5m2: full SD RTOS bundle code digest mismatch");
+        return 0;
+    }
+
+    packed_nand = bundle + S5M2_SD_BUNDLE_HEADER + base_size + app_size;
+    nand = g_malloc(size);
+    if (uncompress2(nand, &size, packed_nand, &input_size) != Z_OK ||
+        size != S5M2_NAND_RAW_SIZE || input_size != nand_size ||
+        !s5m2_sd_digest_matches(nand, size, bundle + 88)) {
+        error_report("s5m2: full SD RTOS bundle runtime image mismatch");
+        return 0;
+    }
+    s->nand_raw = g_steal_pointer(&nand);
+    s->nand_from_sd = true;
+    s->nand_close.notify = s5m2_close_nand;
+    qemu_add_exit_notifier(&s->nand_close);
+    info_report("s5m2: full SD RTOS bundle verified (%u bytes); loaded %lu bytes of runtime NAND from SD",
+                total, (unsigned long)size);
+    return app_size;
+}
+
+static void s5m2_sd_boot_poll(void *opaque)
+{
+    S5M2MachineState *s = opaque;
+    MachineState *machine = MACHINE(s);
+    uint8_t *mailbox = memory_region_get_ram_ptr(&s5m2_lodram1);
+    uint8_t *ram = memory_region_get_ram_ptr(machine->ram);
+    uint8_t *base = ram + (S5M2_RTOS_BASE - S5M2_RAM_BASE);
+    uint8_t *app = ram + (S5M2_PAYLOAD_SOURCE - S5M2_RAM_BASE);
+    g_autofree char *base_hash = NULL;
+    g_autofree char *app_hash = NULL;
+    size_t app_size = S5M2_PAYLOAD_SIZE;
+
+    if (ldq_le_p(mailbox + S5M2_RTOS_MAILBOX - S5M2_RTOS_LODRAM1) !=
+        S5M2_RTOS_BASE) {
+        timer_mod(&s->sd_boot_poll, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 25);
+        return;
+    }
+
+    if (getenv("S5M2_RTOS_SD_BUNDLE")) {
+        const uint8_t *bundle = ram + (S5M2_SD_BUNDLE_ADDR - S5M2_RAM_BASE);
+
+        app_size = s5m2_open_sd_bundle(s, bundle, base, app);
+        if (!app_size) {
+            return;
+        }
+    }
+
+    base_hash = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
+                                            base, S5M2_RTOS_V37_SIZE);
+    app_hash = g_compute_checksum_for_data(G_CHECKSUM_SHA256, app, app_size);
+    if (!s->nand_from_sd &&
+        (strcmp(base_hash, "af6889c46fa6000748c09919c64e022d54fb1adf5f8ff33d40a722c500378601") ||
+         strcmp(app_hash, s5m2_v37_app_sha256))) {
+        error_report("s5m2: SD RTOS handoff rejected (base %s, LZ4 %s)",
+                     base_hash, app_hash);
+        return;
+    }
+    info_report("s5m2: SD base RTOS SHA-256 %s", base_hash);
+    info_report("s5m2: SD application LZ4 SHA-256 %s", app_hash);
+
+    /* The guest filled normal DRAM. Keep the same firmware-visible descriptor
+     * and early alias as the existing host-staged camera boot. */
+    memcpy((uint8_t *)memory_region_get_ram_ptr(&s5m2_hiram)
+               + (S5M2_RTOS_VAHI - S5M2_RTOS_HIRAM),
+           base, S5M2_RTOS_V37_SIZE);
+    s5m2_rtos_boot_fixups(machine);
+    s5m2_write_rtos_descriptor(s, S5M2_PAYLOAD_DESCRIPTOR,
+                              S5M2_PAYLOAD_UNPACKED_SIZE, app_size);
+    async_run_on_cpu(qemu_get_cpu(0), s5m2_sd_start_linux, RUN_ON_CPU_HOST_PTR(s));
+}
+
 static void s5m2_init(MachineState *machine)
 {
     S5M2MachineState *s = S5M2_MACHINE(machine);
     MemoryRegion *sysmem = get_system_memory();
+    const char *rtos = getenv("S5M2_RTOS");
+    bool sd_boot = getenv("S5M2_RTOS_SD_BOOT") != NULL;
+    bool sd_bundle = getenv("S5M2_RTOS_SD_BUNDLE") != NULL;
+    bool rtos_board = sd_boot || rtos;
     const char *rtos_payload = getenv("S5M2_RTOS_PAYLOAD");
     const char *rtos_lz4 = getenv("S5M2_RTOS_LZ4");
     const char *fw_trace = getenv("S5M2_FW_TRACE");
@@ -5084,7 +5274,23 @@ static void s5m2_init(MachineState *machine)
     if (rtos_lz4) {
         rtos_payload = rtos_lz4;
     }
+    bool has_payload = rtos_payload || sd_boot;
     int n;
+
+    if (sd_bundle && (!sd_boot || getenv("S5M2_NAND_RAW") ||
+                      getenv("S5M2_NAND_WRITEBACK") ||
+                      S5M2_RAM_BASE + machine->ram_size <
+                          S5M2_PAYLOAD_SOURCE + S5M2_PAYLOAD_MAX_SIZE)) {
+        error_report("s5m2: full SD RTOS bundle requires the SD boot layout without a host NAND image");
+        exit(EXIT_FAILURE);
+    }
+    if (sd_boot && (rtos || rtos_payload || !machine->kernel_filename ||
+                    machine->smp.cpus != 4 || !getenv("S5M2_BOOT_AFF3") ||
+                    S5M2_RAM_BASE + machine->ram_size <
+                        S5M2_PAYLOAD_SOURCE + S5M2_PAYLOAD_SIZE)) {
+        error_report("s5m2: SD RTOS boot requires the four-core camera boot layout and no host RTOS images");
+        exit(EXIT_FAILURE);
+    }
 
     /* sc2006a maps 4 GiB of physical DRAM. The first 55 MiB house slram
      * and boot data. Linux's 160 MiB DT node covers just its own carveout. */
@@ -5110,11 +5316,11 @@ static void s5m2_init(MachineState *machine)
                     (hwaddr)S5M2_VIDRAM_BASE, (hwaddr)S5M2_VIDRAM_SIZE);
     }
 
-    if (getenv("S5M2_RTOS") && (rtos_payload || getenv("S5M2_RTOS_HIRAM"))) {
+    if (rtos_board && (has_payload || getenv("S5M2_RTOS_HIRAM"))) {
         memory_region_init_ram(&s5m2_hiram, NULL, "s5m2.hiram",
                                S5M2_RTOS_HIRAM_SIZE, &error_fatal);
         memory_region_add_subregion(sysmem, S5M2_RTOS_HIRAM, &s5m2_hiram);
-        if (rtos_payload || getenv("S5M2_RTOS_HIRAM_ALIAS")) {
+        if (has_payload || getenv("S5M2_RTOS_HIRAM_ALIAS")) {
             static MemoryRegion ram_alias;
             hwaddr alias_base = S5M2_RAM_BASE - S5M2_RTOS_VA_OFFSET;
             uint64_t alias_size = MIN(machine->ram_size, S5M2_RTOS_HIRAM +
@@ -5193,7 +5399,7 @@ static void s5m2_init(MachineState *machine)
                            S5M2_LOWRAM_SIZE, &error_fatal);
     memory_region_add_subregion(sysmem, S5M2_LOWRAM_BASE, &s->lowram);
 
-    if (getenv("S5M2_RTOS")) {
+    if (rtos_board) {
         static MemoryRegion rtos_counter;
 
         /* The firmware polls the 64-bit free-running counter in delay loops. */
@@ -5203,8 +5409,10 @@ static void s5m2_init(MachineState *machine)
         memory_region_add_subregion_overlap(sysmem, S5M2_RTOS_COUNTER,
                                             &rtos_counter, 1);
         s5m2_create_nand_geometry(s, sysmem);
-        if (rtos_payload) {
-            s5m2_stage_rtos_payload(s, rtos_payload, rtos_lz4 != NULL);
+        if (has_payload) {
+            if (rtos_payload) {
+                s5m2_stage_rtos_payload(s, rtos_payload, rtos_lz4 != NULL);
+            }
             s5m2_create_bis(s, sysmem);
             s5m2_create_bis_spi(s, sysmem);
         }
@@ -5264,7 +5472,7 @@ static void s5m2_init(MachineState *machine)
     }
 
     bool paint_test_fb = getenv("S5M2_FB_TEST") != NULL;
-    s5m2_create_fb(&s->fb, !rtos_payload || paint_test_fb, paint_test_fb);
+    s5m2_create_fb(&s->fb, !has_payload || paint_test_fb, paint_test_fb);
 
     if (getenv("S5M2_RTOS_HANDSHAKE")) {
         static MemoryRegion hs;
@@ -5320,13 +5528,13 @@ static void s5m2_init(MachineState *machine)
     /* 有了 RTOS 镜像，就把核 1..N 交给它（真实固件就是这样：
      * Linux 只用核 0，核 1-3 跑 RTOS）。没有镜像时核 1..N 关着，等 PSCI 拉起。 */
     {
-        const char *rtos = getenv("S5M2_RTOS");
-        bool rtos_mode = rtos && *rtos;
+        bool rtos_mode = sd_boot || (rtos && *rtos);
 
         if (rtos_mode) {
             /* 先注册 reset（逆序执行 ⇒ 最后跑） */
             S5M2RtosCores *r = g_new0(S5M2RtosCores, 1);
-            if (!s5m2_load_into(machine->ram, S5M2_RTOS_BASE - S5M2_RAM_BASE,
+            if (!sd_boot &&
+                !s5m2_load_into(machine->ram, S5M2_RTOS_BASE - S5M2_RAM_BASE,
                                 "S5M2_RTOS")) {
                 error_report("s5m2: failed to load the requested RTOS into main RAM");
                 exit(EXIT_FAILURE);
@@ -5360,7 +5568,7 @@ static void s5m2_init(MachineState *machine)
                     warn_report("s5m2: 模块基址 0x%" PRIx64 " 不在 RAM 内", mbase);
                 }
             }
-            if (getenv("S5M2_RTOS_MODSTUB") && !rtos_payload) {
+            if (getenv("S5M2_RTOS_MODSTUB") && !has_payload) {
     /* 缺失模块的函数入口（由 adrp/add/br 桩扫描得到） */
     static const uint64_t mod_stubs[] = {
         0x11CA391A8ULL,
@@ -5467,7 +5675,7 @@ static void s5m2_init(MachineState *machine)
                 }
                 info_report("s5m2: 为 %d 个缺失模块函数填了合成桩（返回 0x%x，独占索引 %d）", nstub, stub_ret, stub_idx);
             }
-            if (getenv("S5M2_RTOS_HIRAM")) {
+            if (!sd_boot && getenv("S5M2_RTOS_HIRAM")) {
                 /* 偏移必须是 0x1_0F926000 - 0x1_0F000000 = 0x926000 */
                 s5m2_load_into(&s5m2_hiram, S5M2_RTOS_VAHI - S5M2_RTOS_HIRAM, "S5M2_RTOS");
                 info_report("s5m2: RTOS 镜像副本 @0x%" HWADDR_PRIx,
@@ -5518,51 +5726,14 @@ static void s5m2_init(MachineState *machine)
                 *a1 = 0xD503201FU;
                 *a2 = 0xD503201FU;
             }
-            if (getenv("S5M2_RTOS_NOPSTART")) {
-                char *ram = (char *)memory_region_get_ram_ptr(machine->ram);
-                uint32_t *p3 = (uint32_t *)(ram + (0x40F926010ULL - S5M2_RAM_BASE));
-                *p3 = 0xD503201FU;
-                info_report("s5m2: RTOS 0x40F926010 -> nop");
-            }
             if (getenv("S5M2_RTOS_FORCEPRIMARY")) {
                 char *ram = (char *)memory_region_get_ram_ptr(machine->ram);
                 uint32_t *pb = (uint32_t *)(ram + (0x40F926028ULL - S5M2_RAM_BASE));
                 *pb = 0x1400000AU;
                 info_report("s5m2: RTOS 0x40F926028 b.eq -> b（强制主核路径）");
             }
-            /* 诊断：L2 描述符修正（0x707 表描述符 -> 0x705 块描述符，并清 UXN）*/
-            if (getenv("S5M2_RTOS_L2FIX")) {
-                int k;
-                for (k = 0; k < 2; k++) {
-                    uint64_t a4 = (k == 0) ? 0x40F926328ULL : 0x40F926360ULL;
-                    uint64_t u4 = (k == 0) ? 0x40F92632CULL : 0x40F926364ULL;
-                    uint64_t a1 = (k == 0) ? 0x10F926328ULL : 0x10F926360ULL;
-                    uint64_t u1 = (k == 0) ? 0x10F92632CULL : 0x10F926364ULL;
-                    char *r4 = (char *)memory_region_get_ram_ptr(machine->ram);
-                    /* 诊断：把 0x40F937FD0 的死循环 b . 改成 nop，
-                     * 让 RTOS 继续往下走，看它下一步想做什么。 */
-                    if (getenv("S5M2_RTOS_NOSHALT")) {
-                        uint64_t h = 0x40F937FD0ULL;
-                        char *rr = (char *)memory_region_get_ram_ptr(machine->ram);
-                        *(uint32_t *)(rr + (h - S5M2_RAM_BASE)) = 0xD503201F;
-                        if (getenv("S5M2_RTOS_HIRAM")) {
-                            char *r1 = (char *)memory_region_get_ram_ptr(&s5m2_hiram);
-                            *(uint32_t *)(r1 + (0x10F937FD0ULL - S5M2_RTOS_HIRAM)) = 0xD503201F;
-                        }
-                        info_report("s5m2: RTOS 死循环 0x40F937FD0 -> nop");
-                    }
-
-                    /* 只清 UXN（movk x4,#0x00,lsl#48），保留原来的 mov x4,#0x707。
-                     * 0x707 = page 描述符（bits[1:0]=0b11），在任何层级都合法；
-                     * 改成 0x705 = block（0b01）会让 level 3 的项变成非法描述符。 */
-                    *(uint32_t *)(r4 + (u4 - S5M2_RAM_BASE)) = 0xF2E00004U;
-                    if (getenv("S5M2_RTOS_HIRAM")) {
-                        char *r1 = (char *)memory_region_get_ram_ptr(&s5m2_hiram);
-                        *(uint32_t *)(r1 + (u1 - S5M2_RTOS_HIRAM)) = 0xF2E00004U;
-                    }
-                    (void)a4; (void)a1;
-                }
-                info_report("s5m2: L2 描述符修正（0x705 块 + 清 UXN）");
+            if (!sd_boot) {
+                s5m2_rtos_boot_fixups(machine);
             }
             /* 把 trampoline 写进 RAM（核从它开始，由它设好 SP 再跳原入口） */
             memset((char *)memory_region_get_ram_ptr(machine->ram)
@@ -5579,9 +5750,16 @@ static void s5m2_init(MachineState *machine)
             {
                 int delay_ms = getenv("S5M2_RTOS_DELAY_MS")
                     ? atoi(getenv("S5M2_RTOS_DELAY_MS")) : 200;
-                timer_mod(timer_new_ms(QEMU_CLOCK_VIRTUAL, s5m2_rtos_timer, r),
-                          qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + delay_ms);
-                info_report("s5m2: RTOS 核将在 %d ms 虚拟时间后唤醒", delay_ms);
+                QEMUTimer *timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, s5m2_rtos_timer, r);
+                if (sd_boot) {
+                    s->sd_rtos_start = timer;
+                    s->rtos_delay_ms = delay_ms;
+                    timer_init_ms(&s->sd_boot_poll, QEMU_CLOCK_VIRTUAL, s5m2_sd_boot_poll, s);
+                    timer_mod(&s->sd_boot_poll, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 25);
+                } else {
+                    timer_mod(timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + delay_ms);
+                    info_report("s5m2: RTOS 核将在 %d ms 虚拟时间后唤醒", delay_ms);
+                }
             }
             info_report("s5m2: RTOS at 0x%" HWADDR_PRIx ", CPUs 1..%d start there",
                         (hwaddr)S5M2_RTOS_BASE, machine->smp.cpus - 1);
@@ -5672,10 +5850,10 @@ static void s5m2_init(MachineState *machine)
     }
     s5m2_create_gic(s, sysmem);
     s5m2_create_sd_slots(s, sysmem);
-    if (getenv("S5M2_RTOS") && getenv("S5M2_NAND_CMD")) {
+    if (rtos_board && getenv("S5M2_NAND_CMD")) {
         s->nand_irq = qdev_get_gpio_in(DEVICE(&s->gic), S5M2_NAND_SPI);
     }
-    if (getenv("S5M2_RTOS")) {
+    if (rtos_board) {
         s5m2_create_sensor_banks(s, sysmem);
         if (getenv("S5M2_ISP_EXPERIMENTAL")) {
             /* SEN.SDC[0..13] and SEN.AFPB[0..3] share this single aperture. */
@@ -5748,7 +5926,7 @@ static void s5m2_init(MachineState *machine)
         s5m2_create_i2c(s, sysmem);
         s5m2_create_disp(s, sysmem);
         s5m2_create_csio(s, sysmem);
-        if (rtos_payload) {
+        if (has_payload) {
             const char *vg_profile = getenv("S5M2_GPU_VG");
             unsigned aperture = 8;
 
