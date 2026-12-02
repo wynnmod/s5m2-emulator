@@ -386,7 +386,9 @@ def main():
     parser.add_argument("--require-handoff", action="store_true", help="verify both guest-loaded images and break on the stock RTOS entry")
     parser.add_argument("--loader1-ddr", action="store_true", help="enable the functional V3.7 two-channel DDR PHY")
     parser.add_argument("--loader1-seconds", type=float, default=1.0, help="observe after Loader1 writes its vector")
-    parser.add_argument("--card", type=Path, help="SD image for Loader1 or the U-Boot inserted-card control")
+    media = parser.add_mutually_exclusive_group()
+    media.add_argument("--card", type=Path, help="override the slot 1 SD image")
+    media.add_argument("--no-card", action="store_true", help="boot with both SD slots empty")
     parser.add_argument("--qemu", type=Path, default=DEFAULT_QEMU)
     parser.add_argument("--output-dir", type=Path, default=ROOT / "work/stock-fidelity")
     args = parser.parse_args()
@@ -412,14 +414,20 @@ def main():
         if not args.loader1_only:
             loads, linux = extract(args.nand, work)
             card = args.card
-            if card is None:
+            if card is None and not args.no_card:
                 card = work / "slot1.raw"
                 subprocess.run([sys.executable, TOOLS / "make-sd-card.py", card], check=True)
-            for label, media in (("no-card", None), ("sd-inserted", card)):
+            cases = [("no-card", None)]
+            if card is not None:
+                cases.append(("sd-inserted", card))
+            for label, media in cases:
                 evidence = output / label
                 evidence.mkdir()
                 verify_uboot(args, work, evidence, loads, linux, media)
         if args.loader1:
+            if args.card is None and not args.no_card:
+                args.card = Path(subprocess.check_output(
+                    [sys.executable, TOOLS / "make-sd-card.py", "--ensure-default"], text=True).strip())
             evidence = output / "loader1"
             evidence.mkdir()
             verify_loader1(args, work, evidence)

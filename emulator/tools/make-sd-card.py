@@ -7,6 +7,7 @@ from datetime import datetime
 import os
 from pathlib import Path
 import struct
+import tempfile
 
 
 SECTOR_SIZE = 512
@@ -172,13 +173,41 @@ def add_photo(image, photo):
         raise ValueError('photo grew while copying')
 
 
+def default_card():
+    root = Path(__file__).resolve().parents[2]
+    image = root / 'work/sd/slot1.raw'
+    if not image.exists():
+        image.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=image.parent) as pending:
+            write_volume(pending)
+            with (root / 'emulator/tests/fixtures/P1000001.JPG').open('rb') as photo:
+                add_photo(pending, photo)
+            pending.flush()
+            try:
+                os.link(pending.name, image)
+            except FileExistsError:
+                pass  # Another launcher published its complete card first.
+    if not image.is_file() or image.stat().st_size != DISK_SECTORS * SECTOR_SIZE:
+        raise ValueError(f'expected a 4 GiB default SD image at {image}')
+    return image
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('image', type=Path, help='new raw image file')
+    parser.add_argument('image', type=Path, nargs='?', help='new raw image file')
+    parser.add_argument('--ensure-default', action='store_true',
+                        help='create or reuse the default slot 1 card and print its path')
     parser.add_argument('--photo', type=Path, metavar='PATH',
                         help=f'copy a baseline JPEG unchanged to {PHOTO_PATH}')
     args = parser.parse_args()
     try:
+        if args.ensure_default:
+            if args.image or args.photo:
+                parser.error('--ensure-default takes no image or photo')
+            print(default_card())
+            return
+        if args.image is None:
+            parser.error('an image path is required')
         if args.photo and not args.photo.is_file():
             raise ValueError(f'expected a regular JPEG file: {args.photo}')
         with (args.photo.open('rb') if args.photo else nullcontext()) as photo:

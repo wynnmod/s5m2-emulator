@@ -13,6 +13,7 @@
 #   ./emulator/run.sh --camera-ui --preview-rgb FILE # use a 960x640 RGB24 frame for preview
 #   ./emulator/run.sh --camera-ui --sd-image FILE # attach a writable raw card image to slot 1
 #   ./emulator/run.sh --camera-ui --sd-image2 FILE # attach a writable raw card image to slot 2
+#   ./emulator/run.sh --camera-ui --no-card    # leave both slots empty
 #   ./emulator/run.sh --full --display cocoa   # same, with a window (macOS)
 #   ./emulator/run.sh --full --rtos-payload FILE --ram 512M
 #                                              # stage the V3.7 compress_pr component
@@ -68,6 +69,7 @@ RTOS_SD_BOOT=0
 RTOS_SD_BUNDLE=0
 NAND_BOOT_TMP=""
 PREVIEW_RGB=""
+NO_CARD=0
 ROOTFS1=""
 ROOTFS2=""
 SERIAL=""
@@ -92,6 +94,7 @@ while [[ $# -gt 0 ]]; do
         --rtos-from-sd) RTOS_SD_BOOT=1; shift ;;
         --rtos-bundle) RTOS_SD_BOOT=1; RTOS_SD_BUNDLE=1; shift ;;
         --preview-rgb) PREVIEW_RGB="$2"; shift 2 ;;
+        --no-card) NO_CARD=1; shift ;;
         --sd-image|--sd-image2)
             sd_image="${2:-}"
             [[ -f "$sd_image" && -r "$sd_image" && -w "$sd_image" ]] || {
@@ -123,6 +126,20 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -x "$QEMU" ]] || { echo "ERROR: $QEMU not built (run emulator/build.sh)" >&2; exit 1; }
+
+sd_supplied=0
+for option in ${QEMU_EXTRA[@]+"${QEMU_EXTRA[@]}"}; do
+    case ",$option," in *,if=sd,*|,sd-card,*) sd_supplied=1 ;; esac
+done
+if [[ "$NO_CARD" == 1 && "$sd_supplied" == 1 ]]; then
+    echo "ERROR: --no-card conflicts with an explicit SD image" >&2
+    exit 1
+fi
+if [[ ( "$MODE" == camera-ui || "$MODE" == camera ) && "$NO_CARD" == 0 &&
+      "$sd_supplied" == 0 && "$RTOS_SD_BOOT" == 0 ]]; then
+    sd_image="$(python3 "$HERE/tools/make-sd-card.py" --ensure-default)"
+    QEMU_EXTRA+=(-drive "if=sd,index=0,file=${sd_image//,/,,},format=raw")
+fi
 
 if [[ -n "$PREVIEW_RGB" ]]; then
     [[ "$MODE" == "camera-ui" && -f "$PREVIEW_RGB" ]] || {

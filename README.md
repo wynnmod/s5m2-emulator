@@ -18,6 +18,8 @@ brew install ninja pkg-config glib pixman dtc jpeg-turbo lz4
 
 ### 走一遍相机菜单
 
+相机模式和原厂 Loader1 启动时，卡槽 1 默认插入一张 4 GiB FAT32 SDHC 卡。首次启动会创建 `work/sd/slot1.raw` 并放入一张回放样图，下次启动复用同一镜像。使用 `--no-card` 可测试空卡槽。在 `run.sh` 中用 `--sd-image` 指定自己的卡，在 Loader1 验证器中用 `--card`。
+
 1. 点击 QEMU 窗口取得焦点。在时区提示按 Enter，用方向键选择并确认。时钟页可滚动改值，按 Enter 保存并确认完成提示。
 2. 如出现镜头信息页，选右侧的 `No` 并确认。看到曝光信息后按 Enter 打开菜单。
 3. 从初始曝光 P 的取景页打开菜单，按右键移入曝光模式行，再进入候选项。向下选择 A 并确认，按空格回到取景。曝光标记应显示 A。切换页面时等高亮或文字更新，再按下一键。
