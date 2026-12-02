@@ -366,8 +366,8 @@ def check_independent_sg(q):
 
 def check_ssg_counter(q, qmp):
     trigger, compare, clear = 0x0d156900, 0x0d156904, 0x0d156910
-    enable, status = 0x0d156210, 0x0d156290
-    pending, irq = 0x0d000214, 1 << (0xa6 % 32)
+    enable, status = 0x0d156200, 0x0d156280
+    pending, irq = 0x0d000210, 1 << (0x9f % 32)
     delay = 2_000_000
 
     q(f'writel {compare:#x} 54000')

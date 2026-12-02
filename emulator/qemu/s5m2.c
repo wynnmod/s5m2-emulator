@@ -445,12 +445,12 @@ static const uint32_t s5m2_rtos_tramp[] = {
 #define S5M2_SSG_DELAY_TRIGGER 0x6400
 #define S5M2_SSG_DELAY_STRIDE  0x20
 #define S5M2_SSG_DELAY_CHANNELS 32
-#define S5M2_SSG_COUNTER_ENABLE  0x6210
-#define S5M2_SSG_COUNTER_STATUS  0x6290
+#define S5M2_SSG_COUNTER_ENABLE  0x6200
+#define S5M2_SSG_COUNTER_STATUS  0x6280
 #define S5M2_SSG_COUNTER_TRIGGER 0x6900
 #define S5M2_SSG_COUNTER_LIMIT   0x6904
 #define S5M2_SSG_COUNTER_CLEAR   0x6910
-#define S5M2_SSG_COUNTER_INTID   0xa6
+#define S5M2_SSG_COUNTER_INTID   0x9f
 #define S5M2_SSG_COUNTER_HZ      27000000
 #define S5M2_PAYLOAD_SOURCE  0x42D0E0000ULL
 #define S5M2_PAYLOAD_DEST    0x41CA36000ULL
@@ -4414,7 +4414,7 @@ static void s5m2_ssg_counter_reset(void *opaque)
 }
 
 /* V3.7 writes a 27 MHz compare count to 0x0d156904. The general-counter
- * ISR reads and acknowledges bit 0 at 0x0d156290 before calling the SG driver. */
+ * ISR reads and acknowledges bit 0 at 0x0d156280 before calling the SG driver. */
 static bool s5m2_ssg_counter_write(S5M2SsgCounter *counter, hwaddr off,
                                   uint32_t value)
 {
