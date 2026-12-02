@@ -334,6 +334,36 @@ def check_sg_edges(q):
     assert status() == 0, 'stopped SG generated an edge'
 
 
+def check_independent_sg(q):
+    period0 = 5000 * 1000 // 96
+    period1 = 7500 * 1000 // 96
+    restart_at = 6250 * 1000 // 96
+    sg_flags = 0x16000164
+
+    for base, lines, columns in ((0x16000800, 100, 50), (0x16000900, 125, 60)):
+        q(f'writel {base + 0x18:#x} {lines - 1:#x}')
+        q(f'writel {base + 0x1c:#x} 1')
+        q(f'writel {base + 0x28:#x} {columns:#x}')
+        q(f'writel {base:#x} 1')
+    q('writel 0x16000160 0x101')
+
+    q(f'clock_step {period0}')
+    assert q(f'readl {sg_flags:#x}') == 1, 'SG1 ran on the SG0 period'
+    q(f'writel {sg_flags:#x} 1')
+    q(f'clock_step {restart_at - period0}')
+    q('writel 0x16000800 0')
+    q('writel 0x16000800 1')
+    q(f'clock_step {period1 - restart_at - 1}')
+    assert q(f'readl {sg_flags:#x}') == 0
+    q('clock_step 1')
+    assert q(f'readl {sg_flags:#x}') == 0x100, 'restarting SG0 shifted SG1'
+    q(f'writel {sg_flags:#x} 0x100')
+    q(f'clock_step {restart_at + period0 - period1 - 1}')
+    assert q(f'readl {sg_flags:#x}') == 0
+    q('clock_step 1')
+    assert q(f'readl {sg_flags:#x}') == 1, 'SG0 skipped its restart deadline'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--qemu', type=Path, default=DEFAULT_QEMU)
@@ -354,6 +384,9 @@ def main():
         with machine(executable, directory, replay) as (q, qmp):
             qmp('cont')
             check_sg_edges(q)
+        with machine(executable, directory, replay) as (q, qmp):
+            qmp('cont')
+            check_independent_sg(q)
         with machine(executable, directory, env) as (q, qmp):
             qmp('cont')
             check_sensor_link(q, qmp)
@@ -394,7 +427,7 @@ def main():
             except RuntimeError as exc:
                 message = str(exc)
                 assert '1284x860-p1280.imcomp' in message and f'{required} bytes' in message, message
-    print('PASS: VMI scan positions on GIC 181, three TDNR layouts, exact DMA, queues, GIC 206/207, reset and bounds')
+    print('PASS: independent SG clocks, VMI scan positions on GIC 181, three TDNR layouts, exact DMA, queues, GIC 206/207, reset and bounds')
 
 
 if __name__ == '__main__':
