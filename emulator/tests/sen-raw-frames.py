@@ -132,6 +132,22 @@ def check(executable, directory):
         q(f'clock_step {PERIOD*2}')
         assert q(f'readb {DEST:#x}') == 0x37 and flags(q) == [0]*4, 'duplicated one input'
 
+        # Restarting individual strips must not replay stale paths from the
+        # previous still. A complete set can write a second DDR destination.
+        second = DEST - SIZE
+        configure(q, second)
+        q(f'writeb {second:#x} 0x91')
+        for ch in range(3):
+            q(f'writel {PW+ch*0x100:#x} 2')
+            q(f'writel {PW+ch*0x100:#x} 1')
+        q(f'clock_step {PERIOD*2}')
+        assert q(f'readb {second:#x}') == 0x91 and flags(q) == [0]*4
+        q(f'writel {PW+0x300:#x} 2')
+        q(f'writel {PW+0x300:#x} 1')
+        q(f'clock_step {PERIOD*2}')
+        assert flags(q) == [1]*4 and q(f'readl {second:#x}') == 0x51af0000
+        assert q(f'readb {DEST:#x}') == 0x37
+
         qmp('system_reset')
         deadline = time.monotonic() + 5
         while q(f'readl {PW:#x}') != 2 and time.monotonic() < deadline:

@@ -87,7 +87,8 @@ static void s5m2_sen_raw_frame(S5M2MachineState *s)
     MemoryRegion *ram = MACHINE(s)->ram;
     uint64_t bus, ddr, extent, offset;
 
-    if (!pw->frame || pw->consumed) {
+    /* One transfer per complete group of START commands. */
+    if (!pw->frame || pw->raw_armed != BIT(ARRAY_SIZE(s5m2_raw_strips)) - 1) {
         return;
     }
     /* The master and slave bases are programmed independently. */
@@ -110,7 +111,7 @@ static void s5m2_sen_raw_frame(S5M2MachineState *s)
     offset = ddr - S5M2_RAM_BASE;
     memcpy((uint8_t *)memory_region_get_ram_ptr(ram) + offset, pw->frame, SEN_RAW_SIZE);
     memory_region_set_dirty(ram, offset, SEN_RAW_SIZE);
-    pw->consumed = true;
+    pw->raw_armed = 0;
     for (unsigned ch = 0; ch < ARRAY_SIZE(s5m2_raw_strips); ch++) {
         pw->regs[ch][S5M2_SEN_PWCH_IRQ / 4] |= 1;
     }

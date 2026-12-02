@@ -33,10 +33,12 @@ def read_physical(stream, address, size):
 
 
 def show_isp_wait(stream):
-    # V3.7 worker 0. The callback aggregator at 0x11d781af0 tests these masks.
-    base_offset = 0x830
-    words = struct.unpack("<10I", read_physical(stream, 0x417CD5128, 0x28))
+    # V3.7 worker 0. The RAW and YC callback aggregators start at
+    # 0x11d781a60 and 0x11d781af0 respectively.
+    base_offset = 0x818
+    words = struct.unpack("<16I", read_physical(stream, 0x417CD5110, 0x40))
     pairs = (
+        ("SEN.PWCH", 0x818, 0x81c),
         ("B2B[0]",  0x830, 0x838),
         ("B2B[1]",  0x834, 0x83c),
         ("LTM",     0x840, 0x844),

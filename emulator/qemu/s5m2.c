@@ -1678,7 +1678,7 @@ typedef struct S5M2SensorWrite {
     uint32_t region[4][0x80 / 4];
     qemu_irq irq;
     uint8_t *frame;
-    bool consumed;
+    uint8_t raw_armed;
 } S5M2SensorWrite;
 
 #define S5M2_RSZ_CHANNEL_STRIDE 0x100
@@ -4417,11 +4417,21 @@ static void s5m2_sensor_write_reg(void *opaque, hwaddr off,
                                   uint64_t value, unsigned size)
 {
     S5M2SensorWrite *s = opaque;
+    unsigned channel = off / S5M2_SEN_PWCH_STRIDE;
     unsigned reg = off % S5M2_SEN_PWCH_STRIDE;
-    uint32_t *dest = &s->regs[off / S5M2_SEN_PWCH_STRIDE][reg / 4];
+    uint32_t *dest = &s->regs[channel][reg / 4];
 
     if (reg == 0) {
-        *dest = (value & 3) == 1 ? 1 : 2;
+        bool start = (value & 3) == 1;
+
+        if (channel < ARRAY_SIZE(s5m2_raw_strips)) {
+            if (!start) {
+                s->raw_armed &= ~BIT(channel);
+            } else if (*dest != 1) {
+                s->raw_armed |= BIT(channel);
+            }
+        }
+        *dest = start ? 1 : 2;
     } else if (reg == S5M2_SEN_PWCH_IRQ) {
         *dest &= ~value;
     } else {
@@ -4446,7 +4456,7 @@ static void s5m2_sensor_write_reset(void *opaque)
 
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->region, 0, sizeof(s->region));
-    s->consumed = false;
+    s->raw_armed = 0;
     qemu_set_irq(s->irq, 0);
     for (unsigned i = 0; i < ARRAY_SIZE(s->regs); i++) {
         s->regs[i][0] = 2;
