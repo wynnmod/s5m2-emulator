@@ -118,27 +118,6 @@ static void s5m2_sen_raw_frame(S5M2MachineState *s)
     s5m2_sen_pw_irq(pw);
 }
 
-static uint64_t s5m2_raw_region_read(void *opaque, hwaddr off, unsigned size)
-{
-    uint32_t *regs = opaque;
-    return regs[off / 4];
-}
-
-static void s5m2_raw_region_write(void *opaque, hwaddr off, uint64_t val,
-                                  unsigned size)
-{
-    uint32_t *regs = opaque;
-    regs[off / 4] = val;
-}
-
-static const MemoryRegionOps s5m2_raw_region_ops = {
-    .read = s5m2_raw_region_read,
-    .write = s5m2_raw_region_write,
-    .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 4, .max_access_size = 8 },
-    .impl = { .min_access_size = 4, .max_access_size = 4 },
-};
-
 static void s5m2_sen_raw_init(S5M2MachineState *s, MemoryRegion *sysmem)
 {
     S5M2SensorWrite *pw = &s->sensor_write;
@@ -149,7 +128,8 @@ static void s5m2_sen_raw_init(S5M2MachineState *s, MemoryRegion *sysmem)
     pw->irq = qemu_allocate_irq(s5m2_rtos_peripheral_irq, s,
                                 SEN_RAW_INTID - S5M2_GIC_INTERNAL);
     for (unsigned ch = 0; ch < ARRAY_SIZE(s5m2_raw_strips); ch++) {
-        memory_region_init_io(&pw->region_mmio[ch], OBJECT(s), &s5m2_raw_region_ops,
+        memory_region_init_io(&pw->region_mmio[ch], OBJECT(s),
+                              &s5m2_addrconv_descriptor_ops,
                               pw->region[ch], "s5m2.sen-raw-region", sizeof(pw->region[ch]));
         memory_region_add_subregion(sysmem, 0x16641200 + ch * S5M2_BR_STRIDE,
                                     &pw->region_mmio[ch]);

@@ -1779,11 +1779,18 @@ typedef struct S5M2ZoomWritePorts {
 
 #define S5M2_BR_BUFFERS 20
 #define S5M2_BR_STRIDE 0x400
+#define S5M2_BR_DESCRIPTOR_OFFSET 0x200
+#define S5M2_BR_DESCRIPTOR_SIZE 0x80
 
 typedef struct S5M2BufferReader {
     MemoryRegion mmio[S5M2_BR_BUFFERS];
     uint32_t regs[S5M2_BR_BUFFERS][4];
 } S5M2BufferReader;
+
+typedef struct S5M2SroBufferDescriptors {
+    MemoryRegion mmio[S5M2_BR_BUFFERS];
+    uint32_t regs[S5M2_BR_BUFFERS][S5M2_BR_DESCRIPTOR_SIZE / 4];
+} S5M2SroBufferDescriptors;
 
 typedef struct S5M2ReloadTimer {
     MemoryRegion mmio;
@@ -2185,6 +2192,7 @@ typedef struct S5M2MachineState {
     S5M2BufferReader buffer_reader0;
     S5M2BufferReader buffer_reader1;
     S5M2BufferReader buffer_reader2;
+    S5M2SroBufferDescriptors sro_buffer_descriptors;
     S5M2BufferReader buffer_reader9;
     S5M2SensorTiming sensor_timing;
     S5M2ReloadTimer rtos_tick;
@@ -4147,6 +4155,27 @@ static int64_t s5m2_sensor_period_ns(const S5M2SensorBank *bank,
     return columns ? s5m2_scan_time_ns(lines * columns) : S5M2_SG_PERIOD_NS;
 }
 
+static uint64_t s5m2_addrconv_descriptor_read(void *opaque, hwaddr off, unsigned size)
+{
+    uint32_t *regs = opaque;
+    return regs[off / 4];
+}
+
+static void s5m2_addrconv_descriptor_write(void *opaque, hwaddr off, uint64_t val,
+                                  unsigned size)
+{
+    uint32_t *regs = opaque;
+    regs[off / 4] = val;
+}
+
+static const MemoryRegionOps s5m2_addrconv_descriptor_ops = {
+    .read = s5m2_addrconv_descriptor_read,
+    .write = s5m2_addrconv_descriptor_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
 #include "s5m2-sen-raw.h"
 
 /* An active sensor link supplies line and frame timing even when no
@@ -5273,6 +5302,29 @@ static void s5m2_create_br(S5M2MachineState *s, S5M2BufferReader *br,
                                     &br->mmio[i]);
     }
     qemu_register_reset(s5m2_br_reset, br);
+}
+
+static void s5m2_sro_buffer_descriptors_reset(void *opaque)
+{
+    S5M2SroBufferDescriptors *descriptors = opaque;
+
+    memset(descriptors->regs, 0, sizeof(descriptors->regs));
+}
+
+static void s5m2_create_sro_buffer_descriptors(S5M2MachineState *s,
+                                              MemoryRegion *sysmem, hwaddr base)
+{
+    S5M2SroBufferDescriptors *descriptors = &s->sro_buffer_descriptors;
+
+    for (unsigned i = 0; i < ARRAY_SIZE(descriptors->regs); i++) {
+        memory_region_init_io(&descriptors->mmio[i], OBJECT(s),
+                              &s5m2_addrconv_descriptor_ops, descriptors->regs[i],
+                              "s5m2.addrconv-br2-descriptor",
+                              sizeof(descriptors->regs[i]));
+        memory_region_add_subregion(sysmem, base + S5M2_BR_DESCRIPTOR_OFFSET +
+                                    i * S5M2_BR_STRIDE, &descriptors->mmio[i]);
+    }
+    qemu_register_reset(s5m2_sro_buffer_descriptors_reset, descriptors);
 }
 
 static void s5m2_create_rsz(S5M2MachineState *s, MemoryRegion *sysmem)
@@ -6824,6 +6876,7 @@ static void s5m2_init(MachineState *machine)
         /* SRO configures the still RAW input through category 2. */
         s5m2_create_br(s, &s->buffer_reader2, sysmem, "s5m2.addrconv-br2",
                        0x16651000, S5M2_BR_BUFFERS);
+        s5m2_create_sro_buffer_descriptors(s, sysmem, 0x16651000);
         if (getenv("S5M2_ISP_EXPERIMENTAL")) {
             s5m2_stat_init(&s->statistics, OBJECT(s), sysmem, machine->ram,
                            qemu_allocate_irq(s5m2_rtos_peripheral_irq, s,
@@ -6969,6 +7022,8 @@ static void s5m2_machine_finalize(Object *obj)
         qemu_unregister_reset(s5m2_br_reset, &s->buffer_reader0);
         qemu_unregister_reset(s5m2_br_reset, &s->buffer_reader1);
         qemu_unregister_reset(s5m2_br_reset, &s->buffer_reader2);
+        qemu_unregister_reset(s5m2_sro_buffer_descriptors_reset,
+                              &s->sro_buffer_descriptors);
         qemu_unregister_reset(s5m2_isp_trigger_reset, &s->sro);
         for (unsigned pipe = 0; pipe < ARRAY_SIZE(s->r2y); pipe++) {
             qemu_unregister_reset(s5m2_isp_trigger_reset, &s->r2y[pipe]);

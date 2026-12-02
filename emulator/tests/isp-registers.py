@@ -220,6 +220,24 @@ def check_buffer_readers(q, qmp):
     assert words(cat2) == (2, 41, 42, 43)
     q(f'writel {cat2:#x} 1')
     assert words(cat2) == (3, 41, 42, 43)
+
+    # Static RAW processing programs independent source views for SRO.
+    for slot in (0, 1):
+        descriptor = cat2 + slot * 0x400 + 0x200
+        source = 0x48c9c0400 + slot * 0x1000
+        q(f'writel {descriptor:#x} 0x2004')
+        q(f'writeq {descriptor + 0x10:#x} 0x919380800')
+        q(f'writeq {descriptor + 0x20:#x} {source:#x}')
+        q(f'writel {descriptor + 0x28:#x} 0x1e74800')
+        q(f'writel {descriptor + 0x2c:#x} 0x3e00')
+        assert q(f'readl {descriptor:#x}') == 0x2004
+        assert q(f'readq {descriptor + 0x10:#x}') == 0x919380800
+        assert q(f'readq {descriptor + 0x20:#x}') == source
+        assert q(f'readl {descriptor + 0x28:#x}') == 0x1e74800
+        assert q(f'readl {descriptor + 0x2c:#x}') == 0x3e00
+    assert q(f'readq {cat2 + 0x220:#x}') == 0x48c9c0400
+    assert q(f'readq {cat2 + 0xa20:#x}') == 0
+    assert q(f'readq {first + 0x220:#x}') == 0
     assert words(cat9) == (2, 31, 32, 33)
     q(f'writel {cat9:#x} 1')
     q(f'writel {cat9 + 12:#x} 34')
@@ -245,6 +263,10 @@ def check_buffer_readers(q, qmp):
         time.sleep(.02)
     for base in (first, last, cat2, cat9):
         assert words(base) == idle, f'buffer reader {base:#x} did not reset'
+    for descriptor in (cat2 + 0x200, cat2 + 0x600):
+        assert q(f'readl {descriptor:#x}') == 0
+        assert q(f'readq {descriptor + 0x20:#x}') == 0
+        assert q(f'readl {descriptor + 0x2c:#x}') == 0
 
 
 def check_sensor_p2m(q, qmp):
