@@ -38,7 +38,7 @@ smc_patch="$HERE/qemu/arm-board-smc.patch"
         exit 1
     fi
 )
-for model in s5m2.c s5m2-jpeg.c s5m2-jpeg.h; do
+for model in s5m2.c s5m2-jpeg.c s5m2-jpeg.h s5m2-loader1-cpu.h s5m2-loader1-ddr.h s5m2-loader1-dramc.h; do
     if ! cmp -s "$HERE/qemu/$model" "$QEMU_SOURCE/hw/arm/$model"; then
         cp "$HERE/qemu/$model" "$QEMU_SOURCE/hw/arm/$model"
     fi

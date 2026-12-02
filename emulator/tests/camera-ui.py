@@ -162,7 +162,7 @@ def value_glyph(frame):
     return tuple(max(pixel(frame, x, y)) < 32 for y in range(80, 130) for x in range(850, 920))
 
 
-def exercise(camera, boot_timeout, check_tdnr):
+def complete_first_setup(camera, boot_timeout):
     def osd_page(label, message, page, key='ret', seconds=None):
         return camera.wait(label, camera.osd, lambda words: words[1:3] == [message, page], key, seconds)
 
@@ -192,6 +192,10 @@ def exercise(camera, boot_timeout, check_tdnr):
                          lambda words: words[1:3] in ([0, 0x1173], [0, 0x1001]), 'ret')
     if result[2] == 0x1173:
         osd_page('Lens prompt dismissed', 0, 0x1001)
+
+
+def exercise(camera, boot_timeout, check_tdnr):
+    complete_first_setup(camera, boot_timeout)
     camera.screen('01-standby-P', lambda frame: standby_mode(frame) == 'P')
     camera.screen('02-open-menu', menu_visible, 'ret')
     if not row_focused(camera.lcd()):

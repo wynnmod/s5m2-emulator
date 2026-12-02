@@ -523,6 +523,11 @@ struct S5M2UsioUartState {
     uint8_t rxbuf[256];
     unsigned rx_head, rx_tail;
     uint8_t micon_request[8];
+    uint8_t loader1_micon_body[35];
+    bool loader1_micon_body_valid;
+    uint8_t loader1_micon_latch;
+    bool loader1_micon_status_valid;
+    uint32_t loader1_micon_status;
     unsigned micon_request_len;
     uint16_t body_battery_adc;
     QemuInputHandlerState *micon_keys;
@@ -732,6 +737,52 @@ static void s5m2_micon_reply(S5M2UsioUartState *s)
         [11] = 0x800, /* Display / delete (menu return) rocker, centered. */
     };
     int size;
+
+    /* The Loader1 profile stores the bodies of its five cached replies,
+     * in the same order as the cache records in SRAM. */
+    static const struct {
+        uint8_t command, bytes;
+    } loader1_replies[] = {
+        { 0x4b, 3 }, { 0x4a, 23 }, { 0x40, 3 }, { 0x42, 3 }, { 0x17, 3 },
+    };
+
+    if (s->loader1_micon_body_valid) {
+        size_t offset = 0;
+
+        /* Boot status is stored by Loader1 in DRAM, outside the SRAM capture. */
+        if (response[0] == 0x4e && s->micon_request[1] == 1 &&
+            s->loader1_micon_status_valid) {
+            response[1] = s->loader1_micon_status >> 16;
+            stw_be_p(response + 2, s->loader1_micon_status);
+            s5m2_uart_receive(s, response, 4);
+            return;
+        }
+        if (response[0] == 0x5a) {
+            /* Loader1 sends its startup notification and awaits a four-byte ACK. */
+            s5m2_uart_receive(s, response, 4);
+            return;
+        }
+        for (unsigned i = 0; i < ARRAY_SIZE(loader1_replies); i++) {
+            unsigned length = loader1_replies[i].bytes;
+
+            if (s->micon_request[0] == loader1_replies[i].command) {
+                memcpy(response + 1, s->loader1_micon_body + offset, length);
+                if (response[0] == 0x4b) {
+                    if (s->micon_request[1] == 1) {
+                        uint8_t mask = s->micon_request[3];
+                        s->loader1_micon_latch = (s->loader1_micon_latch & ~mask) |
+                                                 (s->micon_request[2] & mask);
+                    }
+                    response[1] = s->loader1_micon_latch;
+                }
+                s5m2_uart_receive(s, response, 1 + length);
+                info_report("s5m2: Loader1 Micon command %#x, %u-byte reply",
+                            response[0], 1 + length);
+                return;
+            }
+            offset += length;
+        }
+    }
 
     switch (s->micon_request[0]) {
     case 0x03:
@@ -958,6 +1009,29 @@ static void s5m2_uart_realize(DeviceState *dev, Error **errp)
     S5M2UsioUartState *s = S5M2_USIO_UART(dev);
 
     s->micon = s->index == S5M2_MICON_UART && getenv("S5M2_MICON");
+    if (s->micon && getenv("S5M2_LOADER1_MICON")) {
+        const char *path = getenv("S5M2_LOADER1_MICON");
+        g_autofree char *body = NULL;
+        gsize size;
+
+        if (!g_file_get_contents(path, &body, &size, NULL) ||
+            size != sizeof(s->loader1_micon_body)) {
+            error_setg(errp, "expected a %zu-byte Loader1 Micon profile",
+                       sizeof(s->loader1_micon_body));
+            return;
+        }
+        memcpy(s->loader1_micon_body, body, size);
+        s->loader1_micon_body_valid = true;
+        const char *status = getenv("S5M2_LOADER1_MICON_STATUS");
+        if (status) {
+            if (qemu_strtoui(status, NULL, 16, &s->loader1_micon_status) ||
+                s->loader1_micon_status > 0xffffff) {
+                error_report("s5m2: invalid 24-bit Loader1 Micon status");
+                exit(EXIT_FAILURE);
+            }
+            s->loader1_micon_status_valid = true;
+        }
+    }
     memory_region_init_io(&s->iomem, OBJECT(dev), &s5m2_uart_ops, s,
                           TYPE_S5M2_USIO_UART, S5M2_UART_STRIDE);
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
@@ -986,6 +1060,7 @@ static void s5m2_uart_reset(DeviceState *dev)
 {
     S5M2UsioUartState *s = S5M2_USIO_UART(dev);
 
+    s->loader1_micon_latch = s->loader1_micon_body[0];
     s->keys_down = 0;
     s->keys_pending = 0;
     memset(s->key_reports, 0, sizeof(s->key_reports));
@@ -1732,6 +1807,172 @@ typedef struct S5M2BisSpi {
     bool rx_ready;
 } S5M2BisSpi;
 
+/*
+ * The stock Loader1 prepares a request and polls this block at EL3.
+ * The reset inputs, device identity and physical latency still need
+ * cold-boot evidence. Keep the inferred register contract opt-in.
+ */
+#define S5M2_LOADER1_CONTROL_BASE    0x0DFFF000ULL
+#define S5M2_LOADER1_CONTROL_SIZE    0xA0
+#define S5M2_LOADER1_COMMAND         0x00
+#define S5M2_LOADER1_STATUS          0x0C
+#define S5M2_LOADER1_ACK             0x10
+#define S5M2_LOADER1_STATUS_BITS     0x30
+
+typedef struct S5M2Loader1Control {
+    MemoryRegion mmio;
+    QEMUTimer completion;
+    uint32_t registers[S5M2_LOADER1_CONTROL_SIZE / sizeof(uint32_t)];
+    uint32_t pending;
+} S5M2Loader1Control;
+
+static void s5m2_loader1_control_reset(void *opaque)
+{
+    S5M2Loader1Control *control = opaque;
+
+    timer_del(&control->completion);
+    memset(control->registers, 0, sizeof(control->registers));
+    control->pending = 0;
+}
+
+static void s5m2_loader1_control_complete(void *opaque)
+{
+    S5M2Loader1Control *control = opaque;
+
+    control->registers[S5M2_LOADER1_STATUS / 4] = control->pending;
+    info_report("s5m2: Loader1 control completion %#x", control->pending);
+}
+
+static uint64_t s5m2_loader1_control_read(void *opaque, hwaddr off,
+                                        unsigned size)
+{
+    S5M2Loader1Control *control = opaque;
+
+    return control->registers[off / 4];
+}
+
+static void s5m2_loader1_control_write(void *opaque, hwaddr off, uint64_t value,
+                                      unsigned size)
+{
+    S5M2Loader1Control *control = opaque;
+
+    switch (off) {
+    case S5M2_LOADER1_ACK:
+        control->registers[S5M2_LOADER1_STATUS / 4] &=
+            ~(value & S5M2_LOADER1_STATUS_BITS);
+        break;
+    case S5M2_LOADER1_STATUS:
+        break;
+    case S5M2_LOADER1_COMMAND:
+        control->registers[off / 4] = value;
+        if ((value & ~3ULL) == 0xAA00 && (value & 3)) {
+            control->pending = (value & 3) << 4;
+            timer_mod_ns(&control->completion,
+                         qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000);
+        }
+        break;
+    default:
+        control->registers[off / 4] = value;
+        break;
+    }
+}
+
+static const MemoryRegionOps s5m2_loader1_control_ops = {
+    .read = s5m2_loader1_control_read,
+    .write = s5m2_loader1_control_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = {
+        .min_access_size = 4,
+        .max_access_size = 4,
+    },
+};
+
+static void s5m2_create_loader1_control(S5M2Loader1Control *control,
+                                        Object *owner, MemoryRegion *sysmem)
+{
+    timer_init_ns(&control->completion, QEMU_CLOCK_VIRTUAL,
+                  s5m2_loader1_control_complete, control);
+    qemu_register_reset(s5m2_loader1_control_reset, control);
+    memory_region_init_io(&control->mmio, owner, &s5m2_loader1_control_ops,
+                          control, "s5m2.loader1-control",
+                          S5M2_LOADER1_CONTROL_SIZE);
+    memory_region_add_subregion_overlap(sysmem, S5M2_LOADER1_CONTROL_BASE,
+                                        &control->mmio, 100);
+}
+
+/* Loader1 writes these CCU update bits and waits for them to self-clear. */
+typedef struct S5M2ClockUpdate {
+    MemoryRegion mmio;
+    QEMUTimer update;
+    uint32_t value;
+    uint32_t mask;
+    hwaddr address;
+} S5M2ClockUpdate;
+
+static void s5m2_clock_update_complete(void *opaque)
+{
+    S5M2ClockUpdate *clock = opaque;
+
+    clock->value &= ~clock->mask;
+    info_report("s5m2: Loader1 clock update complete at %#" HWADDR_PRIx,
+                clock->address);
+}
+
+static void s5m2_clock_update_reset(void *opaque)
+{
+    S5M2ClockUpdate *clock = opaque;
+
+    timer_del(&clock->update);
+    clock->value = 0;
+}
+
+static uint64_t s5m2_clock_update_read(void *opaque, hwaddr off, unsigned size)
+{
+    S5M2ClockUpdate *clock = opaque;
+
+    return clock->value;
+}
+
+static void s5m2_clock_update_write(void *opaque, hwaddr off, uint64_t value,
+                                    unsigned size)
+{
+    S5M2ClockUpdate *clock = opaque;
+
+    clock->value = value;
+    if (value & clock->mask) {
+        timer_mod_ns(&clock->update,
+                     qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000);
+    }
+}
+
+static const MemoryRegionOps s5m2_clock_update_ops = {
+    .read = s5m2_clock_update_read,
+    .write = s5m2_clock_update_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = {
+        .min_access_size = 4,
+        .max_access_size = 4,
+    },
+};
+
+static void s5m2_create_clock_update(S5M2ClockUpdate *clock, Object *owner,
+                                     MemoryRegion *sysmem, hwaddr address,
+                                     uint32_t mask)
+{
+    clock->address = address;
+    clock->mask = mask;
+    timer_init_ns(&clock->update, QEMU_CLOCK_VIRTUAL,
+                  s5m2_clock_update_complete, clock);
+    qemu_register_reset(s5m2_clock_update_reset, clock);
+    memory_region_init_io(&clock->mmio, owner, &s5m2_clock_update_ops,
+                          clock, "s5m2.clock-update", 4);
+    memory_region_add_subregion_overlap(sysmem, address, &clock->mmio, 100);
+}
+
+#include "s5m2-loader1-ddr.h"
+#include "s5m2-loader1-dramc.h"
+#include "s5m2-loader1-cpu.h"
+
 typedef struct S5M2MachineState {
     MachineState parent_obj;
     struct arm_boot_info boot;
@@ -1746,6 +1987,11 @@ typedef struct S5M2MachineState {
     MemoryRegion sd_dma_sram[2];
     MemoryRegion sd_mode_mmio[2];
     uint32_t sd_mode[2];
+    S5M2Loader1Control loader1_control;
+    S5M2ClockUpdate loader1_clock[3];
+    S5M2Loader1DDR loader1_ddr;
+    S5M2Loader1Dramc loader1_dramc;
+    S5M2Loader1CpuControl loader1_cpu;
     MemoryRegion unknown_mmio;
     MemoryRegion lowram;
     MemoryRegion rtos_payload;
@@ -1753,6 +1999,7 @@ typedef struct S5M2MachineState {
     MemoryRegion nand_layout;
     MemoryRegion nand_id;
     MemoryRegion nand_buffer;
+    MemoryRegion nand_dma_window;
     MemoryRegion nand_cmd;
     MemoryRegion lens_gpio;
     uint8_t *nand_raw;
@@ -1824,11 +2071,16 @@ typedef struct S5M2MachineState {
     int fake_irq;
     QEMUTimer gic_timer;
     int gic_irq;
+    bool loader1_board;
     bool camera_key_inputs;
 } S5M2MachineState;
 
 static void s5m2_rtos_irq_group1(unsigned intid)
 {
+    /* Loader1 programs interrupt groups itself while executing at EL3. */
+    if (((S5M2MachineState *)qdev_get_machine())->loader1_board) {
+        return;
+    }
     hwaddr group = S5M2_GICD_BASE + 0x80 + (intid / 32) * 4;
     uint32_t bits = address_space_ldl_le(&address_space_memory, group,
                                          MEMTXATTRS_UNSPECIFIED, NULL);
@@ -1975,9 +2227,10 @@ static void s5m2_nand_update_irq(S5M2MachineState *s)
 {
     bool complete = s->nand_thread_complete & s->nand_regs[0x154 / 4];
     bool controller = s->nand_intr & s->nand_intr_en & ~BIT(31);
+    bool error = s->nand_regs[0x128 / 4] & s->nand_regs[0x130 / 4];
 
     qemu_set_irq(s->nand_irq,
-                 (s->nand_intr_en & BIT(31)) && (complete || controller));
+                 (s->nand_intr_en & BIT(31)) && (complete || controller || error));
 }
 
 static uint64_t s5m2_nand_read(void *opaque, hwaddr off, unsigned size)
@@ -2055,7 +2308,9 @@ static bool s5m2_nand_transfer_pages(S5M2MachineState *s, uint32_t command,
     length = page_length * pages;
     if (destination >= S5M2_NAND_DMA_BASE) {
         /* The flash DMA master sees high DRAM through its 32-bit window. */
-        destination += S5M2_LOWRAM_BASE - S5M2_NAND_DMA_BASE;
+        uint64_t window = ldq_le_p(memory_region_get_ram_ptr(&s->nand_dma_window));
+        destination += S5M2_LOWRAM_BASE - S5M2_NAND_DMA_BASE +
+                       (window & 0x380000000ULL);
         if (destination >= S5M2_RAM_BASE) {
             ram = MACHINE(s)->ram;
             destination -= S5M2_RAM_BASE;
@@ -2065,6 +2320,11 @@ static bool s5m2_nand_transfer_pages(S5M2MachineState *s, uint32_t command,
         }
     } else if (destination >= S5M2_NAND_BUFFER_BASE) {
         destination -= S5M2_NAND_BUFFER_BASE;
+    } else if (destination >= 0x08200000 && destination + length <= 0x08220000 &&
+               memory_region_is_mapped(&s5m2_lodram1)) {
+        /* Loader1 reads training data directly into its on-chip SRAM. */
+        ram = &s5m2_lodram1;
+        destination -= S5M2_RTOS_LODRAM1;
     } else {
         return false;
     }
@@ -2142,6 +2402,10 @@ static void s5m2_nand_write(void *opaque, hwaddr off, uint64_t value,
     case 0x114:
         s->nand_intr_en = value;
         break;
+    case 0x128: /* Thread error interrupt status */
+    case 0x14c: /* V3.7 also acknowledges this thread event bank by writing ones. */
+        s->nand_regs[off / 4] &= ~(uint32_t)value;
+        break;
     case 0x138:
         s->nand_thread_complete &= ~(uint32_t)value;
         break;
@@ -2163,6 +2427,9 @@ static void s5m2_nand_write(void *opaque, hwaddr off, uint64_t value,
         case 0x40001000:
             ok = s5m2_nand_erase_block(s);
             break;
+        }
+        if (!ok) {
+            s->nand_regs[0x128 / 4] |= BIT(thread);
         }
         s->nand_thread[thread] = ok ? 0x8000 : 0xc000;
         s5m2_nand_trace(s, value);
@@ -2252,9 +2519,11 @@ static void s5m2_disp_vblank(void *opaque)
 
     if (events & ~regs[S5M2_DISP_IRQ_STATUS / 4]) {
         /* The RTOS LCD handler receives this interrupt on its primary core. */
-        address_space_stq_le(&address_space_memory,
-                             S5M2_GICD_BASE + 0x6000 + S5M2_LCD_INTID * 8,
-                             0, MEMTXATTRS_UNSPECIFIED, NULL);
+        if (!s->loader1_board) {
+            address_space_stq_le(&address_space_memory,
+                                 S5M2_GICD_BASE + 0x6000 + S5M2_LCD_INTID * 8,
+                                 0, MEMTXATTRS_UNSPECIFIED, NULL);
+        }
         s5m2_rtos_irq_group1(S5M2_LCD_INTID);
         regs[S5M2_DISP_IRQ_STATUS / 4] |= events;
     }
@@ -2864,6 +3133,12 @@ static void s5m2_open_nand(S5M2MachineState *s, const char *path)
     qemu_add_exit_notifier(&s->nand_close);
 }
 
+static void s5m2_nand_reset_window(void *opaque)
+{
+    S5M2MachineState *s = opaque;
+    stq_le_p(memory_region_get_ram_ptr(&s->nand_dma_window), 0);
+}
+
 static void s5m2_create_nand_geometry(S5M2MachineState *s, MemoryRegion *sysmem)
 {
     uint8_t *layout;
@@ -2877,6 +3152,11 @@ static void s5m2_create_nand_geometry(S5M2MachineState *s, MemoryRegion *sysmem)
         if (raw_path) {
             s5m2_open_nand(s, raw_path);
         }
+        /* Loader1 selects the physical 2 GiB window for NAND DMA master 0x1d. */
+        memory_region_init_ram(&s->nand_dma_window, NULL, "s5m2.nand-dma-window",
+                               8, &error_fatal);
+        memory_region_add_subregion(sysmem, 0x140400b0, &s->nand_dma_window);
+        qemu_register_reset(s5m2_nand_reset_window, s);
         memory_region_init_io(&s->nand_cmd, OBJECT(s), &s5m2_nand_ops, s,
                               "s5m2.nand-cmd", S5M2_NAND_CMD_SIZE);
         memory_region_add_subregion(sysmem, S5M2_NAND_BASE, &s->nand_cmd);
@@ -4750,7 +5030,7 @@ static void s5m2_doorbell_write(void *opaque, hwaddr off, uint64_t val, unsigned
 
     memcpy(s5m2_doorbell_ram + off, &val, size);
 
-    if (off == S5M2_DOORBELL_OFF && (val & 1) && ms) {
+    if (off == S5M2_DOORBELL_OFF && (val & 1) && ms && !ms->loader1_board) {
         /* 第 164 轮：真实 DTB 里 ipcu 通道用的中断是 SPI 25/26
          *   snrtos0@6 interrupts = <0 0x19 4>  -> SPI 25
          *   snrtos0@7 interrupts = <0 0x1a 4>  -> SPI 26
@@ -4774,7 +5054,7 @@ static void s5m2_doorbell_write(void *opaque, hwaddr off, uint64_t val, unsigned
         }
     }
 
-    if (off == S5M2_DOORBELL_OFF && (val & 1) && ms && ms->parent_obj.ram) {
+    if (off == S5M2_DOORBELL_OFF && (val & 1) && ms && !ms->loader1_board && ms->parent_obj.ram) {
         char *r = (char *)memory_region_get_ram_ptr(ms->parent_obj.ram);
         if (S5M2_RTOS_WAITFLAG >= S5M2_RAM_BASE &&
             S5M2_RTOS_WAITFLAG < S5M2_RAM_BASE + S5M2_RAM_SIZE) {
@@ -4850,7 +5130,7 @@ static void s5m2_create_gic(S5M2MachineState *s, MemoryRegion *sysmem)
     qdev_prop_set_uint32(gicdev, "num-cpu", machine->smp.cpus);
     qdev_prop_set_uint32(gicdev, "num-irq", S5M2_NUM_IRQ);
     qdev_prop_set_uint32(gicdev, "revision", 3);
-    qdev_prop_set_bit(gicdev, "has-security-extensions", false);
+    qdev_prop_set_bit(gicdev, "has-security-extensions", s->loader1_board);
     redist = qlist_new();
     qlist_append_int(redist, machine->smp.cpus);
     qdev_prop_set_array(gicdev, "redist-region-count", redist);
@@ -5251,13 +5531,15 @@ static void s5m2_init(MachineState *machine)
     const char *rtos = getenv("S5M2_RTOS");
     bool sd_boot = getenv("S5M2_RTOS_SD_BOOT") != NULL;
     bool sd_bundle = getenv("S5M2_RTOS_SD_BUNDLE") != NULL;
-    bool rtos_board = sd_boot || rtos;
+    bool loader1_board = getenv("S5M2_LOADER1_BOARD") != NULL;
+    bool rtos_board = sd_boot || rtos || loader1_board;
     const char *rtos_payload = getenv("S5M2_RTOS_PAYLOAD");
     const char *rtos_lz4 = getenv("S5M2_RTOS_LZ4");
     const char *fw_trace = getenv("S5M2_FW_TRACE");
     const char *battery_adc = getenv("S5M2_BATTERY_ADC");
     unsigned int sample = 840;
 
+    s->loader1_board = loader1_board;
     s->fb.lcd_plane = S5M2_RTOS_LCD_PLANE;
     if (battery_adc && (qemu_strtoui(battery_adc, NULL, 0, &sample) ||
                         sample > 0x3ff)) {
@@ -5409,7 +5691,7 @@ static void s5m2_init(MachineState *machine)
         memory_region_add_subregion_overlap(sysmem, S5M2_RTOS_COUNTER,
                                             &rtos_counter, 1);
         s5m2_create_nand_geometry(s, sysmem);
-        if (has_payload) {
+        if (has_payload || loader1_board) {
             if (rtos_payload) {
                 s5m2_stage_rtos_payload(s, rtos_payload, rtos_lz4 != NULL);
             }
@@ -5442,6 +5724,21 @@ static void s5m2_init(MachineState *machine)
                     (hwaddr)S5M2_RTOS_LODRAM2, (hwaddr)S5M2_RTOS_LODRAM2_SZ);
     }
 
+    if (getenv("S5M2_LOADER1_DDR")) {
+        s5m2_loader1_dramc_init(&s->loader1_dramc, OBJECT(s), sysmem);
+        s5m2_loader1_ddr_init(&s->loader1_ddr, OBJECT(s), sysmem);
+    }
+    if (getenv("S5M2_LOADER1_CONTROL")) {
+        s5m2_loader1_cpu_init(&s->loader1_cpu, OBJECT(s), sysmem);
+        s5m2_create_loader1_control(&s->loader1_control, OBJECT(s), sysmem);
+        s5m2_create_clock_update(&s->loader1_clock[0], OBJECT(s), sysmem,
+                                 0x0D154030, BIT(0));
+        s5m2_create_clock_update(&s->loader1_clock[1], OBJECT(s), sysmem,
+                                 0x0DFFE030, BIT(0));
+        s5m2_create_clock_update(&s->loader1_clock[2], OBJECT(s), sysmem,
+                                 0x0D153080, 7);
+    }
+
     /* slram 的两块区域：rfs1 @0x4_012A0000（4 MiB 分区），rfs2 @0x4_016A0000 */
     if (getenv("S5M2_LOAD_ROOTFS")) {
         s5m2_load_into(&s->lowram, 0x012A0000, "S5M2_ROOTFS1");
@@ -5472,7 +5769,7 @@ static void s5m2_init(MachineState *machine)
     }
 
     bool paint_test_fb = getenv("S5M2_FB_TEST") != NULL;
-    s5m2_create_fb(&s->fb, !has_payload || paint_test_fb, paint_test_fb);
+    s5m2_create_fb(&s->fb, (!has_payload && !loader1_board) || paint_test_fb, paint_test_fb);
 
     if (getenv("S5M2_RTOS_HANDSHAKE")) {
         static MemoryRegion hs;
@@ -5780,6 +6077,11 @@ static void s5m2_init(MachineState *machine)
              * 期间并发跑 BSS 清零，把 Linux 的启动彻底压死（实测
              * -smp>=2 + RTOS 时 Linux 一行都打不出来）。等定时器再唤醒。 */
             if (n > 0) {
+                if (loader1_board && getenv("S5M2_LOADER1_CONTROL")) {
+                    object_property_set_int(cpuobj, "rvbar",
+                                            S5M2_LOADER1_SECONDARY_VECTOR,
+                                            &error_abort);
+                }
                 object_property_set_bool(cpuobj, "start-powered-off", true,
                                          &error_abort);
             }
@@ -5926,7 +6228,7 @@ static void s5m2_init(MachineState *machine)
         s5m2_create_i2c(s, sysmem);
         s5m2_create_disp(s, sysmem);
         s5m2_create_csio(s, sysmem);
-        if (has_payload) {
+        if (has_payload || loader1_board) {
             const char *vg_profile = getenv("S5M2_GPU_VG");
             unsigned aperture = 8;
 
@@ -6018,6 +6320,24 @@ static void s5m2_machine_finalize(Object *obj)
         qemu_free_irq(s->tdnr.irq[pipe]);
     }
     g_free(s->fb.preview);
+    if (getenv("S5M2_LOADER1_DDR")) {
+        s5m2_loader1_dramc_destroy(&s->loader1_dramc);
+        s5m2_loader1_ddr_destroy(&s->loader1_ddr);
+    }
+    if (memory_region_is_mapped(&s->loader1_control.mmio)) {
+        qemu_unregister_reset(s5m2_loader1_cpu_reset, &s->loader1_cpu);
+        qemu_unregister_reset(s5m2_loader1_control_reset, &s->loader1_control);
+        timer_del(&s->loader1_control.completion);
+        for (unsigned i = 0; i < ARRAY_SIZE(s->loader1_clock); i++) {
+            S5M2ClockUpdate *clock = &s->loader1_clock[i];
+
+            qemu_unregister_reset(s5m2_clock_update_reset, clock);
+            timer_del(&clock->update);
+        }
+    }
+    if (memory_region_is_mapped(&s->nand_dma_window)) {
+        qemu_unregister_reset(s5m2_nand_reset_window, s);
+    }
     if (s->nand_raw) {
         qemu_remove_exit_notifier(&s->nand_close);
         s5m2_close_nand(&s->nand_close, NULL);

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check guest NAND page programs and block erases across QEMU exits."""
+"""Check NAND writeback, thread status and the physical interrupt line."""
 
 import argparse
 from pathlib import Path
@@ -27,6 +27,43 @@ def check(q):
     assert q('readl 0x18000000') == WORD
 
 
+def check_interrupts(q):
+    # Stock RTOS acknowledges all thread events before its first page scan.
+    for status in (0x19800128, 0x19800138, 0x1980014c):
+        q(f'writel {status:#x} 0xffffffff')
+        assert q(f'readl {status:#x}') == 0, f'W1C set status at {status:#x}'
+    q('writel 0x19800114 0x80000000')  # Global interrupt enable.
+    q('writel 0x19800130 0x6')  # Only errors on threads 1 and 2 can interrupt.
+    q('writel 0x19800154 0')
+
+    def irq_pending():
+        return bool(q('readl 0x0d00021c') & 0x80)  # GICD ISPENDR7, INTID 231.
+
+    q('writel 0x19800000 0x40202200')  # Valid read on thread 0.
+    assert q('readl 0x19800014') == 0x8000
+    assert q('readl 0x19800128') == q('readl 0x1980014c') == 0
+    assert q('readl 0x19800138') == 1 and not irq_pending()
+    q('writel 0x19800154 1')
+    assert irq_pending(), 'unmasking the completed read did not assert the IRQ'
+    q('writel 0x19800138 1')
+    assert not irq_pending(), 'acknowledging the read did not release the IRQ'
+    q('writel 0x19800154 0')
+
+    # DMA address zero is outside the controller windows, so both reads fail.
+    q('writel 0x19800008 0')
+    for thread in (1, 2):
+        q(f'writel 0x19800000 {0x40202200 | (thread << 24):#x}')
+        q(f'writel 0x19800010 {thread}')
+        assert q('readl 0x19800014') == 0xc000
+    assert q('readl 0x19800128') == q('readl 0x19800138') == 0x6
+    assert irq_pending(), 'thread errors must interrupt with completion IRQs masked'
+    q('writel 0x19800138 0x6')
+    q('writel 0x19800128 0x2')
+    assert q('readl 0x19800128') == 0x4 and irq_pending()
+    q('writel 0x19800128 0x4')
+    assert q('readl 0x19800128') == 0 and not irq_pending()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--qemu', type=Path, default=DEFAULT_QEMU)
@@ -46,12 +83,13 @@ def main():
                 env['S5M2_NAND_WRITEBACK'] = '1'
             with machine(args.qemu.resolve(), directory, env) as (q, qmp):
                 check(q)
+                check_interrupts(q)
                 qmp('quit')
             with nand.open('rb') as stream:
                 assert stream.read(4) == (WORD.to_bytes(4, 'little') if writable else b'\xff' * 4)
                 stream.seek(RAW_BLOCK)
                 assert stream.read(RAW_BLOCK) == bytes([255 if writable else 0]) * RAW_BLOCK
-    print('NAND private writes and writeback OK')
+    print('NAND private writes, writeback and thread IRQs OK')
 
 
 if __name__ == '__main__':

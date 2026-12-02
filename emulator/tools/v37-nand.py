@@ -108,24 +108,51 @@ def load_partition(update, entry, cache):
     return data
 
 
-def collect_blocks(update, components):
+def loader1_mbr():
+    # The V3.7 installer reserves the first logical block for the MBR. Each
+    # 1024 physical blocks contributes 1000 logical blocks to the FTL.
+    # Its second partition stores the results of cold DDR calibration.
+    limits = (0x100, 0x78000, 0x7d000, 0x7d000, 0x7d000)
+    mbr = bytearray(b"\xff" * BLOCK_SIZE)
+    mbr[:SECTOR_SIZE] = bytes(SECTOR_SIZE)
+
+    def chs(sector):
+        cylinder, rest = divmod(sector, 255 * 63)
+        head, track_sector = divmod(rest, 63)
+        return bytes((head, (track_sector + 1) | ((cylinder >> 2) & 0xc0), cylinder & 0xff))
+
+    for i, (first, end) in enumerate(zip(limits, limits[1:])):
+        struct.pack_into("<B3sB3sII", mbr, 446 + i * 16,
+                         0, chs(first), 0xff, chs(end - 1), first, end - first)
+    mbr[510:512] = b"\x55\xaa"
+    return mbr
+
+
+def collect_blocks(update, components, *, loader1_boot=False):
     with update.open("rb") as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as image:
         entries = looks_like_table(image, 0x2EC, 58)
         if (read_header(image)["model_id"] != "MC8223" or not entries or
                 len(entries) != 58 or entries[6]["name"] != "compress_pr"):
             raise ValueError("expected the S5M2 V3.7 update directory")
 
-    mbr = bytearray(BLOCK_SIZE)
-    struct.pack_into("<B3xII", mbr, 0x1C2, 0x0B,
-                     PARTITION_START // SECTOR_SIZE, PARTITION_SIZE // SECTOR_SIZE)
-    mbr[0x1FE:0x200] = b"\x55\xaa"
-    mbr[PAGE_SIZE:] = b"\xff" * (BLOCK_SIZE - PAGE_SIZE)
+    if loader1_boot:
+        mbr = loader1_mbr()
+        first_sector, sector_count = struct.unpack_from("<II", mbr, 454)
+        partition_start = first_sector * SECTOR_SIZE
+        partition_size = sector_count * SECTOR_SIZE
+    else:
+        partition_start, partition_size = PARTITION_START, PARTITION_SIZE
+        mbr = bytearray(BLOCK_SIZE)
+        struct.pack_into("<B3xII", mbr, 0x1C2, 0x0B,
+                         partition_start // SECTOR_SIZE, partition_size // SECTOR_SIZE)
+        mbr[0x1FE:0x200] = b"\x55\xaa"
+        mbr[PAGE_SIZE:] = b"\xff" * (BLOCK_SIZE - PAGE_SIZE)
     blocks = {0: mbr}
 
     # The program partition also supplies a load table and ancillary data
     # that the application reads from NAND after the kernel has started.
-    # compress_pr uses the machine's existing boot path. The final entry
-    # is an installer placeholder for the MBR.
+    # Direct-boot mode stages compress_pr separately. Stock Loader1 also
+    # needs this component on the medium at its update-directory address.
     cache = Path(os.environ.get("S5M2_PLAIN_CACHE",
                                 ROOT / "work" / "nand" / "plain"))
     component = components / "06_compress_pr.bin"
@@ -142,15 +169,17 @@ def collect_blocks(update, components):
                     raise
         del payload
 
-    for index in (5, *range(7, 57)):
+    for index in range(5, len(entries)):
+        if index in (6, 57) and not loader1_boot:
+            continue
         entry = entries[index]
         if not entry["size"]:
             continue
         data = load_partition(update, entry, cache)
-        address = int(entry["addr_b"], 16)
-        if len(data) != entry["size"] or not PARTITION_START <= address:
+        address = partition_start + int(entry["addr_b"], 16) - PARTITION_START
+        if len(data) != entry["size"] or not partition_start <= address:
             raise ValueError(f"{entry['name']}: unexpected V3.7 partition size or address")
-        if address + len(data) > PARTITION_START + PARTITION_SIZE:
+        if address + len(data) > partition_start + partition_size:
             raise ValueError(f"{entry['name']}: partition exceeds simulated NAND")
 
         if 7 <= index < 7 + len(POSTBOOT_BASES):
@@ -172,7 +201,7 @@ def collect_blocks(update, components):
     return blocks
 
 
-def write_image(output, blocks):
+def write_image(output, blocks, *, loader1_boot=False):
     erased = b"\xff" * RAW_BLOCK_SIZE
     if output.exists():
         raise FileExistsError(f"NAND output already exists: {output}")
@@ -186,12 +215,14 @@ def write_image(output, blocks):
             spare = bytearray(b"\xff" * SPARE_SIZE)
             # Keep both bad-block marker bytes erased. The FTL skips them
             # when reading the type, big-endian logical block and serial.
-            struct.pack_into(">BHBB", spare, 2, 0, logical, 1, 0)
-            # App 扫描块时先读 page 1 的 spare 再读 page 0，
-            # 所以 page 0/1 都要带 FTL 元数据，否则会被判成擦除块。
+            serial = 0 if loader1_boot else 1
+            struct.pack_into(">BHBB", spare, 2, 0, logical, serial, 0)
+            # The installer writes the tag on page zero. Preserve both tags
+            # for callers using the original direct-boot image.
+            tag_pages = 1 if loader1_boot else 2
             for offset in range(0, BLOCK_SIZE, PAGE_SIZE):
                 image.write(data[offset:offset + PAGE_SIZE])
-                image.write(spare if offset < 2 * PAGE_SIZE
+                image.write(spare if offset < tag_pages * PAGE_SIZE
                              else erased[:SPARE_SIZE])
         image.flush()
         os.link(image.name, output)
@@ -203,10 +234,12 @@ def main():
     parser.add_argument("components", type=Path,
                         help="directory for the boot component 06_compress_pr.bin")
     parser.add_argument("output", type=Path, help="new raw NAND image to create")
+    parser.add_argument("--loader1-boot", action="store_true",
+                        help="use the V3.7 installer partition layout, DDR settings partition and on-media RTOS payload")
     args = parser.parse_args()
     try:
-        blocks = collect_blocks(args.update, args.components)
-        write_image(args.output, blocks)
+        blocks = collect_blocks(args.update, args.components, loader1_boot=args.loader1_boot)
+        write_image(args.output, blocks, loader1_boot=args.loader1_boot)
     except (OSError, ValueError, struct.error, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")
     print(f"{args.output}: {BLOCK_COUNT * RAW_BLOCK_SIZE} bytes, {len(blocks)} mapped blocks")

@@ -54,7 +54,7 @@ def clients(monitor, qtest):
 
 
 @contextmanager
-def machine(executable, directory, extra_env=None):
+def machine(executable, directory, extra_env=None, *, ram_size="512M"):
     # A single literal in a valid raw LZ4 block selects the camera peripheral path.
     # The qtest accelerator never executes guest instructions.
     block = directory / 'payload.lz4'
@@ -63,7 +63,7 @@ def machine(executable, directory, extra_env=None):
     env.update(S5M2_RTOS='', S5M2_RTOS_LZ4=str(block))
     if extra_env:
         env.update(extra_env)
-    args = [str(executable), '-M', 's5m2', '-m', '512M', '-accel', 'qtest', '-S',
+    args = [str(executable), '-M', 's5m2', '-m', ram_size, '-accel', 'qtest', '-S',
             '-display', 'none', '-monitor', 'none', '-serial', 'none',
             '-qmp', 'unix:qmp.sock,server=on,wait=off',
             '-qtest', 'unix:qtest.sock,server=on,wait=off', '-qtest-log', os.devnull]
