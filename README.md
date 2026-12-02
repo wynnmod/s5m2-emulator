@@ -32,6 +32,23 @@ brew install ninja pkg-config glib pixman dtc jpeg-turbo lz4
 | P、A、S、M、V | 照片程序、光圈优先、快门优先、手动、创意视频模式 |
 | 1、2 | 单拍、连拍驱动选择 |
 
+### macOS 机背输入面板
+
+按[原厂 Loader1 启动说明](docs/stock-loader1-boot.md)构建新版 QEMU，以 `--menu --observe` 打开相机窗口。出现原厂菜单后，在另一个终端从仓库根目录运行以下命令。
+
+```sh
+./emulator/rear-controls/build.sh
+open "work/S5M2 Rear Controls.app"
+```
+
+面板自动连接本工作树最近打开的 Loader1 观察窗口。多个实例同时运行时，可在面板输入指定实例 `observer.txt` 首行的 QMP 路径并点击「连接」。使用其他位置的 app 或指定的 QMP 套接字时，也可以手动连接。
+
+点击「半按快门」会短暂闭合半按触点，点击「按快门」会同时闭合半按和全按触点。两种操作均自动释放。
+
+回放、Q、MENU/SET、DISP.、取消/删除和四向按压都通过 QEMU 传给固件。DISP. 使用键盘 D 切换取景信息。面板的两个旋转按钮借用上下键逐项移动。独立旋转编码器、LVF、AF 模式和 AF ON 的硬件接线仍待实现。
+
+在 Loader1 路径上已读到回放键的固件扫描位。以 `--card work/nand/playback.raw` 挂卡实测时，等待 65 秒仍未进入照片页。下文的 `--camera-ui` 路径已验证读取 JPEG 及返回取景。要让面板连接这个模式，在相机启动命令末尾添加 `--qemu-args -qmp unix:/tmp/s5m2-rear.sock,server=on,wait=off`，再在面板中连接该路径。
+
 ### 回放一张照片
 
 在仓库根目录创建一张带样图的 4 GiB 稀疏 FAT32 卡。生成器要求一个尚不存在的文件名，之后启动可直接复用这张卡。

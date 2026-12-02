@@ -300,7 +300,7 @@ def verify_loader1(args, work, output):
         raise ValueError("Expected the original S5M2 V3.7 loader1 partition")
     body = work / "loader1.bin"
     body.write_bytes(part[2048:])
-    qemu, env = command(args, work, [(body, 0x08200000)], map_sram=True)
+    qemu, env = command(args, work, [(body, 0x08200000)], card=args.card, map_sram=True)
     env.update(S5M2_NAND_RAW=str(args.nand.resolve()), S5M2_NAND_CMD="1")
     if args.loader1_control:
         env.update(S5M2_LOADER1_CONTROL="1", S5M2_NAND_TRACE="1", S5M2_NAND_TRACE_MAX="9000")
@@ -386,7 +386,7 @@ def main():
     parser.add_argument("--require-handoff", action="store_true", help="verify both guest-loaded images and break on the stock RTOS entry")
     parser.add_argument("--loader1-ddr", action="store_true", help="enable the functional V3.7 two-channel DDR PHY")
     parser.add_argument("--loader1-seconds", type=float, default=1.0, help="observe after Loader1 writes its vector")
-    parser.add_argument("--card", type=Path, help="optional existing SD image (blank FAT32 by default)")
+    parser.add_argument("--card", type=Path, help="SD image for Loader1 or the U-Boot inserted-card control")
     parser.add_argument("--qemu", type=Path, default=DEFAULT_QEMU)
     parser.add_argument("--output-dir", type=Path, default=ROOT / "work/stock-fidelity")
     args = parser.parse_args()

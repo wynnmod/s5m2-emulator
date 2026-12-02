@@ -304,7 +304,7 @@ static const uint32_t s5m2_rtos_tramp[] = {
 #define S5M2_UART_IRQ_TX     314              /* e700000 tx = 0x13a       */
 #define S5M2_RTOS_UART       4
 #define S5M2_MICON_UART      5
-#define S5M2_MICON_KEY_COUNT 10
+#define S5M2_MICON_KEY_COUNT 11
 #define S5M2_NUM_SPI         384
 #define S5M2_GIC_INTERNAL    32
 #define S5M2_NUM_IRQ         (S5M2_GIC_INTERNAL + S5M2_NUM_SPI)
@@ -609,7 +609,7 @@ static void s5m2_uart_receive(void *opaque, const uint8_t *buf, int size)
 static const QKeyCode s5m2_camera_keys[S5M2_MICON_KEY_COUNT] = {
     Q_KEY_CODE_LEFT, Q_KEY_CODE_RIGHT, Q_KEY_CODE_UP, Q_KEY_CODE_DOWN,
     Q_KEY_CODE_RET, Q_KEY_CODE_TAB, Q_KEY_CODE_SPC, Q_KEY_CODE_ESC, Q_KEY_CODE_F,
-    Q_KEY_CODE_BACKSPACE,
+    Q_KEY_CODE_BACKSPACE, Q_KEY_CODE_D,
 };
 static const uint16_t s5m2_camera_dpad_adc[] = { 0, 0x610, 0x2e2, 0x96a };
 #define S5M2_MICON_DPAD_MASK 0x0f
@@ -619,6 +619,7 @@ static const uint16_t s5m2_camera_dpad_adc[] = { 0, 0x610, 0x2e2, 0x96a };
 #define S5M2_MICON_RETURN   BIT(7)
 #define S5M2_KEY_FULL       BIT(8)
 #define S5M2_KEY_PLAYBACK   BIT(9)
+#define S5M2_MICON_DISP     BIT(10)
 
 /* Pointer clicks operate the focused menu item. Each notch or click produces
  * one camera switch pulse, including horizontal scrolling on a trackpad. */
@@ -827,6 +828,8 @@ static void s5m2_micon_reply(S5M2UsioUartState *s)
             }
             if (keys & S5M2_MICON_RETURN) {
                 stw_be_p(response + 1 + 2 * 11, 0xfff);
+            } else if (keys & S5M2_MICON_DISP) {
+                stw_be_p(response + 1 + 2 * 11, 0);
             }
             if (keys & S5M2_MICON_DPAD_MASK) {
                 unsigned direction = ctz32(keys & S5M2_MICON_DPAD_MASK);
@@ -836,7 +839,7 @@ static void s5m2_micon_reply(S5M2UsioUartState *s)
             /* The shutter and playback GPIOs share this key scan cycle. */
             s5m2_micon_report_keys(s, S5M2_MICON_DPAD_MASK | S5M2_MICON_QUICK |
                                      S5M2_MICON_RETURN | S5M2_KEY_HALF |
-                                     S5M2_KEY_FULL | S5M2_KEY_PLAYBACK);
+                                     S5M2_KEY_FULL | S5M2_KEY_PLAYBACK | S5M2_MICON_DISP);
             size = sizeof(response);
         } else {
             size = 4;
