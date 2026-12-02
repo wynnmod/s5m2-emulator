@@ -1711,17 +1711,22 @@ typedef struct S5M2IspTriggers {
 #define S5M2_TDNR_INT_STATUS 0x010
 #define S5M2_TDNR_AUTO_TRIGGER 0x804
 #define S5M2_TDNR_DONE BIT(0)
+#define S5M2_TDNR_STILL_BASE 0x5ea705000ULL
+#define S5M2_TDNR_STILL_MODE 0x122
 
 static const struct {
     const char *name;
-    unsigned width, height, ddr_pitch;
+    unsigned width, height, pitch;
+    uint32_t mode;
 } s5m2_tdnr_formats[] = {
-    { "3004x1688-p2304.imcomp", 3004, 1688, 2304 },
-    { "1284x860-p1280.imcomp", 1284, 860, 1280 },
-    { "1284x724-p1280.imcomp", 1284, 724, 1280 },
+    { "3004x1688-p2304.imcomp", 3004, 1688, 2304, 0x111 },
+    { "1284x860-p1280.imcomp", 1284, 860, 1280, 0x111 },
+    { "1284x724-p1280.imcomp", 1284, 724, 1280, 0x111 },
+    { "2008x1344-p3584.yc", 2008, 1344, 3584, S5M2_TDNR_STILL_MODE },
 };
 
 typedef struct S5M2TdnrWrite {
+    MemoryRegion *ram;
     const uint8_t *data;
     size_t plane_size;
     hwaddr offset[2];
@@ -1729,7 +1734,9 @@ typedef struct S5M2TdnrWrite {
 
 typedef struct S5M2Tdnr {
     MemoryRegion mmio;
+    MemoryRegion still_ram;
     MemoryRegion *ram;
+    bool preview_supplied;
     uint8_t *frames[ARRAY_SIZE(s5m2_tdnr_formats)];
     qemu_irq irq[S5M2_ISP_PIPES];
     /* The firmware can prepare a second request while the first is running. */
@@ -4117,7 +4124,7 @@ static int64_t s5m2_sensor_period_ns(const S5M2SensorBank *bank,
  * host TDNR buffer was provided. Pixel DMA is checked separately. */
 static bool s5m2_sensor_input_timing(S5M2MachineState *s)
 {
-    return s->tdnr.ram || s5m2_slvs0_receiving(&s->sensor_rx);
+    return s->tdnr.preview_supplied || s5m2_slvs0_receiving(&s->sensor_rx);
 }
 
 static void s5m2_vmi_schedule(S5M2VmiCompare *cmp, int64_t now)
@@ -4155,7 +4162,7 @@ static void s5m2_sensor_link_changed(void *opaque)
     }
 }
 
-static void s5m2_tdnr_frame(S5M2Tdnr *tdnr);
+static void s5m2_tdnr_frame(S5M2Tdnr *tdnr, bool sensor_receiving);
 
 static void s5m2_sg_edge(void *opaque)
 {
@@ -4220,7 +4227,7 @@ static void s5m2_sensor_frame(void *opaque)
     }
     if (regs[S5M2_SG_HDOCYC / 4]) {
         s5m2_sg_pulse(timing, channel, origin);
-    } else if (!s->tdnr.ram) {
+    } else if (!s->tdnr.preview_supplied) {
         timing->regs[S5M2_SGVHD_STATUS / 4] |= active & flag;
     }
     if (channel == 0) {
@@ -4240,7 +4247,8 @@ static void s5m2_sensor_frame(void *opaque)
     if (s->tdnr.ram &&
         (channel == 0 || (!(timing->running & 1) && active &&
                           channel == ctz32(active) / 8))) {
-        s5m2_tdnr_frame(&s->tdnr);
+        s5m2_tdnr_frame(&s->tdnr, channel == 0 &&
+                         s5m2_slvs0_receiving(&s->sensor_rx));
     }
     s5m2_sensor_update_irq(timing);
     sg->next_frame_ns = origin + period;
@@ -4743,27 +4751,32 @@ static void s5m2_tdnr_irq(S5M2Tdnr *tdnr, unsigned pipe)
                                      r[S5M2_TDNR_INT_ENABLE / 4]));
 }
 
-/* V3.7's IM_COMP mode 9 gives the TDNR port precisely twice the DDR
- * byte address and line pitch. Validate both planes before accepting DMA. */
+/* IM_COMP mode 9 doubles the DDR address and line pitch on the bus.
+ * The captured still layout bypasses that converter. Its two high addresses
+ * have experimental backing only when a matching host frame is supplied. */
 static void s5m2_tdnr_submit(S5M2Tdnr *tdnr, unsigned pipe)
 {
     const uint32_t *r = tdnr->regs[pipe];
     S5M2TdnrWrite request = { 0 };
+    bool still = r[0x040 / 4] == S5M2_TDNR_STILL_MODE;
+    uint64_t base = still ? S5M2_TDNR_STILL_BASE : S5M2_RAM_BASE;
+    unsigned address_shift = still ? 0 : 1;
     uint64_t ram_size;
     unsigned slot;
 
-    if (!tdnr->ram || r[0x040 / 4] != 0x111 || r[0x044 / 4] != 0x10011 ||
+    if (!tdnr->ram || r[0x044 / 4] != 0x10011 ||
         r[0x170 / 4] || r[0x174 / 4] || r[0x184 / 4]) {
         return;
     }
     for (unsigned i = 0; i < ARRAY_SIZE(s5m2_tdnr_formats); i++) {
-        unsigned stride = s5m2_tdnr_formats[i].ddr_pitch * 2;
+        unsigned stride = s5m2_tdnr_formats[i].pitch << address_shift;
         unsigned size = s5m2_tdnr_formats[i].width |
                         s5m2_tdnr_formats[i].height << 16;
 
-        if (r[0x048 / 4] == size && r[0x180 / 4] == (stride | stride << 16)) {
+        if (r[0x040 / 4] == s5m2_tdnr_formats[i].mode &&
+            r[0x048 / 4] == size && r[0x180 / 4] == (stride | stride << 16)) {
             request.data = tdnr->frames[i];
-            request.plane_size = s5m2_tdnr_formats[i].ddr_pitch *
+            request.plane_size = s5m2_tdnr_formats[i].pitch *
                                  s5m2_tdnr_formats[i].height;
             break;
         }
@@ -4772,17 +4785,18 @@ static void s5m2_tdnr_submit(S5M2Tdnr *tdnr, unsigned pipe)
         return;
     }
 
-    ram_size = memory_region_size(tdnr->ram);
+    request.ram = still ? &tdnr->still_ram : tdnr->ram;
+    ram_size = memory_region_size(request.ram);
     for (unsigned i = 0; i < 2; i++) {
         unsigned reg = 0x160 / 4 + 2 * i;
         uint64_t bus = r[reg] | (uint64_t)r[reg + 1] << 32;
-        uint64_t pa = bus >> 1;
+        uint64_t pa = bus >> address_shift;
 
-        if ((bus & 1) || pa < S5M2_RAM_BASE || ram_size < request.plane_size ||
-            pa - S5M2_RAM_BASE > ram_size - request.plane_size) {
+        if ((bus & 1) || pa < base || ram_size < request.plane_size ||
+            pa - base > ram_size - request.plane_size) {
             return;
         }
-        request.offset[i] = pa - S5M2_RAM_BASE;
+        request.offset[i] = pa - base;
     }
     if (MAX(request.offset[0], request.offset[1]) -
         MIN(request.offset[0], request.offset[1]) < request.plane_size) {
@@ -4796,20 +4810,21 @@ static void s5m2_tdnr_submit(S5M2Tdnr *tdnr, unsigned pipe)
     tdnr->queued[pipe] = slot + 1;
 }
 
-static void s5m2_tdnr_frame(S5M2Tdnr *tdnr)
+static void s5m2_tdnr_frame(S5M2Tdnr *tdnr, bool sensor_receiving)
 {
     for (unsigned pipe = 0; pipe < S5M2_ISP_PIPES; pipe++) {
         const S5M2TdnrWrite *req = &tdnr->requests[pipe][0];
         uint8_t *ram;
 
-        if (!tdnr->queued[pipe]) {
+        if (!tdnr->queued[pipe] ||
+            (req->ram == &tdnr->still_ram && !sensor_receiving)) {
             continue;
         }
-        ram = memory_region_get_ram_ptr(tdnr->ram);
+        ram = memory_region_get_ram_ptr(req->ram);
         for (unsigned plane = 0; plane < 2; plane++) {
             memcpy(ram + req->offset[plane], req->data + plane * req->plane_size,
                    req->plane_size);
-            memory_region_set_dirty(tdnr->ram, req->offset[plane], req->plane_size);
+            memory_region_set_dirty(req->ram, req->offset[plane], req->plane_size);
         }
         if (--tdnr->queued[pipe]) {
             tdnr->requests[pipe][0] = tdnr->requests[pipe][1];
@@ -4819,7 +4834,7 @@ static void s5m2_tdnr_frame(S5M2Tdnr *tdnr)
     }
 }
 
-static void s5m2_tdnr_load_frames(S5M2MachineState *s)
+static void s5m2_tdnr_load_frames(S5M2MachineState *s, MemoryRegion *sysmem)
 {
     const char *directory = getenv("S5M2_TDNR_FRAMES");
     S5M2Tdnr *tdnr = &s->tdnr;
@@ -4834,7 +4849,7 @@ static void s5m2_tdnr_load_frames(S5M2MachineState *s)
     for (unsigned i = 0; i < ARRAY_SIZE(s5m2_tdnr_formats); i++) {
         g_autofree char *path = g_build_filename(directory,
                                                  s5m2_tdnr_formats[i].name, NULL);
-        size_t size = 2 * s5m2_tdnr_formats[i].ddr_pitch *
+        size_t size = 2 * s5m2_tdnr_formats[i].pitch *
                       s5m2_tdnr_formats[i].height;
         struct stat st;
         FILE *file;
@@ -4863,6 +4878,15 @@ static void s5m2_tdnr_load_frames(S5M2MachineState *s)
         }
         fclose(file);
         tdnr->ram = MACHINE(s)->ram;
+        if (s5m2_tdnr_formats[i].mode == S5M2_TDNR_STILL_MODE) {
+            memory_region_init_ram_nomigrate(&tdnr->still_ram, OBJECT(s),
+                                             "s5m2.tdnr-still", size,
+                                             &error_fatal);
+            memory_region_add_subregion(sysmem, S5M2_TDNR_STILL_BASE,
+                                        &tdnr->still_ram);
+        } else {
+            tdnr->preview_supplied = true;
+        }
     }
     if (!tdnr->ram) {
         error_report("s5m2: no supported TDNR frame files in %s", directory);
@@ -5150,7 +5174,7 @@ static void s5m2_create_isp_pipeline(S5M2MachineState *s, MemoryRegion *sysmem)
                           &s->tdnr, "s5m2.tdnr",
                           (S5M2_ISP_PIPES + 1) * S5M2_TDNR_STRIDE);
     memory_region_add_subregion(sysmem, 0x162c0000, &s->tdnr.mmio);
-    s5m2_tdnr_load_frames(s);
+    s5m2_tdnr_load_frames(s, sysmem);
     qemu_register_reset(s5m2_tdnr_reset, &s->tdnr);
     s5m2_create_isp_triggers(s, &s->ltm, sysmem, "s5m2.ltm",
                              0x16240000, 0x2000, true,

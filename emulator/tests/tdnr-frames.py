@@ -364,6 +364,45 @@ def check_independent_sg(q):
     assert q(f'readl {sg_flags:#x}') == 1, 'SG0 skipped its restart deadline'
 
 
+def check_still_dma(q, qmp, directory):
+    pitch, height, width = 0xe00, 1344, 2008
+    length = pitch * height
+    y, c = 0x5ea705000, 0x5eab9d000
+    low = 0x410000000
+    irq = 1 << (206 % 32)
+
+    for offset, value in ((0x40, 0x122), (0x44, 0x10011),
+                          (0x48, height << 16 | width), (0x180, pitch << 16 | pitch),
+                          (0x0c, 1)):
+        write_reg(q, 0, offset, value)
+    q(f'writeq {TDNR + 0x160:#x} {y:#x}')
+    q(f'writeq {TDNR + 0x168:#x} {c:#x}')
+    q(f'writeb {low:#x} {SENTINEL}')
+    write_reg(q, 0, 4, 1)
+    enable_vd(q)
+    q(f'clock_step {PERIOD_NS * 2}')
+    assert status(q, 0) == 0 and q(f'readb {y:#x}') == 0, 'DMA ran with SLVS stopped'
+
+    q('writel 0x16001538 0xff')
+    q('writel 0x16001504 0x4001')
+    q(f'clock_step {PERIOD_NS}')
+    data = (directory / '2008x1344-p3584.yc').read_bytes()
+    for address, expected in ((y, data[:length]), (c, data[length:])):
+        expect_memory(qmp, directory / 'dma.bin', address, expected)
+    assert status(q, 0) == 1 and q('readl 0xd000218') & irq
+    write_reg(q, 0, 0x10, 1)
+    assert not (q('readl 0xd000218') & irq)
+
+    # A bad second plane must leave both apertures untouched.
+    write_reg(q, 0, 4, 0)
+    q(f'writeb {y:#x} {SENTINEL}')
+    q(f'writeq {TDNR + 0x168:#x} {c + 4:#x}')
+    write_reg(q, 0, 4, 1)
+    q(f'clock_step {PERIOD_NS * 2}')
+    assert status(q, 0) == 0 and q(f'readb {y:#x}') == SENTINEL
+    assert q(f'readb {low:#x}') == SENTINEL
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--qemu', type=Path, default=DEFAULT_QEMU)
@@ -427,7 +466,14 @@ def main():
             except RuntimeError as exc:
                 message = str(exc)
                 assert '1284x860-p1280.imcomp' in message and f'{required} bytes' in message, message
-    print('PASS: independent SG clocks, VMI scan positions on GIC 181, three TDNR layouts, exact DMA, queues, GIC 206/207, reset and bounds')
+    with tempfile.TemporaryDirectory(prefix='s5m2-tdnr-still-', dir='/tmp') as tmp:
+        directory = Path(tmp)
+        length = 1344 * 0xe00
+        (directory / '2008x1344-p3584.yc').write_bytes(b'Y' * length + b'C' * length)
+        with machine(executable, directory, dict(env, S5M2_TDNR_FRAMES=tmp)) as (q, qmp):
+            qmp('cont')
+            check_still_dma(q, qmp, directory)
+    print('PASS: independent SG clocks, VMI scan positions on GIC 181, four TDNR layouts, exact DMA, queues, GIC 206/207, reset and bounds')
 
 
 if __name__ == '__main__':
