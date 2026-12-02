@@ -28,17 +28,19 @@ for required in configure subprojects/keycodemapdb/README \
 done
 
 echo "== installing board model into QEMU source =="
-smc_patch="$HERE/qemu/arm-board-smc.patch"
-(
-    cd "$QEMU_SOURCE"
-    if patch -p1 --forward --dry-run < "$smc_patch" >/dev/null 2>&1; then
-        patch -p1 --forward < "$smc_patch"
-    elif ! patch -p1 --reverse --dry-run < "$smc_patch" >/dev/null 2>&1; then
-        echo "ERROR: cannot apply the board SMC patch to $QEMU_SOURCE" >&2
-        exit 1
-    fi
-)
-for model in s5m2.c s5m2-jpeg.c s5m2-jpeg.h s5m2-loader1-cpu.h s5m2-loader1-ddr.h s5m2-loader1-dramc.h; do
+for patch_file in "$HERE/qemu/arm-board-smc.patch" "$HERE/qemu/arm-gic-sgi1r.patch"; do
+    (
+        cd "$QEMU_SOURCE"
+        if patch -p1 --forward --dry-run < "$patch_file" >/dev/null 2>&1; then
+            patch -p1 --forward < "$patch_file"
+        elif ! patch -p1 --reverse --dry-run < "$patch_file" >/dev/null 2>&1; then
+            echo "ERROR: cannot apply $patch_file to $QEMU_SOURCE" >&2
+            exit 1
+        fi
+    )
+done
+for model in s5m2.c s5m2-jpeg.c s5m2-jpeg.h s5m2-loader1-cpu.h s5m2-loader1-ddr.h \
+             s5m2-loader1-dramc.h s5m2-sensor-rx.h s5m2-sen-raw.h s5m2-statistics.h s5m2-image-spi.h s5m2-shutter.h; do
     if ! cmp -s "$HERE/qemu/$model" "$QEMU_SOURCE/hw/arm/$model"; then
         cp "$HERE/qemu/$model" "$QEMU_SOURCE/hw/arm/$model"
     fi

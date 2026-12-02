@@ -88,6 +88,42 @@ def check(q, qmp):
         expect(q(f'readl {reg:#x}'), value, reg)
 
 
+def check_sensor_receiver(q, qmp):
+    control = 0x16000408
+    q(f'writeq {control:#x} 0x1000000010000000')
+    assert q(f'readl {control + 4:#x}') == 0x10000000
+    q(f'writel {control:#x} {q(f"readl {control:#x}") | 0x11000:#x}')
+    assert q(f'readq {control:#x}') == 0x1000000010011000
+
+    for receiver in range(4):
+        base = 0x16001400 + receiver * 0x400
+        q(f'writel {base + 0x104:#x} 0x8000')
+        stopped = q(f'readl {base + 0x104:#x}')
+        q(f'writel {base + 0x104:#x} {stopped | 1:#x}')
+        assert q(f'readl {base + 0x104:#x}') == 0x8001
+        q(f'writel {base + 0x138:#x} {0xff >> receiver:#x}')
+        q(f'writel {base + 0x204:#x} 0x4001')
+        assert q(f'readl {base + 0x104:#x}') == 0x8001
+        assert q(f'readl {base + 0x204:#x}') == 0x4001
+        for off in (0x24, 0x108, 0x110, 0x118, 0x11c, 0x208):
+            q(f'writel {base + off:#x} 0xffffffff')
+            assert q(f'readl {base + off:#x}') == 0
+    for receiver in range(4):
+        assert q(f'readl {0x16001538 + receiver * 0x400:#x}') == 0xff >> receiver
+
+    for hole in (0x16000458, 0x16000520, 0x1600065c, 0x1600142c, 0x16001700):
+        q(f'writel {hole:#x} 0xffffffff')
+        assert q(f'readl {hole:#x}') == 0
+    qmp('system_reset')
+    deadline = time.monotonic() + 5
+    while q(f'readq {control:#x}') and time.monotonic() < deadline:
+        time.sleep(.02)
+    assert q(f'readq {control:#x}') == 0
+    for receiver in range(4):
+        for off in (0x104, 0x138, 0x204):
+            assert q(f'readl {0x16001400 + receiver * 0x400 + off:#x}') == 0
+
+
 def check_sensor_flags(q, qmp):
     status = (0x16000100, 0x16000104, 0x16000164, 0x160001a0)
     # Firmware acknowledges these four sets of interrupt flags by writing ones.
@@ -110,6 +146,24 @@ def check_sensor_flags(q, qmp):
     q(f'writel {sg:#x} 0x100')
     assert q('readl 0xd000214') & irq == 0
     assert all(q(f'readl {reg:#x}') == 0 for reg in status)
+
+
+def check_r2y(q, qmp):
+    # The three triggers on each R2Y pipe start and stop independently.
+    regs = [base + off for base in (0x16308000, 0x16388000)
+            for off in (0x004, 0x1100, 0x1200)]
+    for reg in regs:
+        assert q(f'readl {reg:#x}') == 2
+        q(f'writel {reg:#x} 1')
+        assert q(f'readl {reg:#x}') == 1
+    for reg in regs[:3]:
+        q(f'writel {reg:#x} 0')
+    assert tuple(q(f'readl {reg:#x}') for reg in regs) == (2, 2, 2, 1, 1, 1)
+    qmp('system_reset')
+    deadline = time.monotonic() + 5
+    while q(f'readl {regs[-1]:#x}') != 2 and time.monotonic() < deadline:
+        time.sleep(.02)
+    assert all(q(f'readl {reg:#x}') == 2 for reg in regs)
 
 
 def check_buffer_readers(q, qmp):
@@ -155,18 +209,91 @@ def check_buffer_readers(q, qmp):
         assert words(base) == idle, f'buffer reader {base:#x} did not reset'
 
 
+def check_sensor_p2m(q, qmp):
+    channels = [0x16006800 + ch * 0x100 for ch in range(8)]
+    pwch0 = 0x16007000
+    for reg in channels:
+        assert q(f'readl {reg:#x}') == 2
+        q(f'writel {reg:#x} 0x101')
+        assert q(f'readl {reg:#x}') == 1
+    assert q(f'readl {pwch0:#x}') == 2
+
+    for ch, reg in enumerate(channels):
+        q(f'writel {reg:#x} {2 if ch % 2 else 0}')
+        assert q(f'readl {reg:#x}') == 2
+        if ch < 7:
+            assert q(f'readl {channels[ch + 1]:#x}') == 1
+    reg = channels[-1]
+    q(f'writeq {reg + 0x68:#x} 0x123456789abcdef0')
+    assert q(f'readq {reg + 0x68:#x}') == 0x123456789abcdef0
+    assert q(f'readq {channels[0] + 0x68:#x}') == 0
+    q(f'writel {reg:#x} 1')
+    qmp('system_reset')
+    deadline = time.monotonic() + 5
+    while q(f'readl {reg:#x}') != 2 and time.monotonic() < deadline:
+        time.sleep(.02)
+    assert q(f'readl {reg:#x}') == 2
+    assert q(f'readq {reg + 0x68:#x}') == 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--qemu', type=Path, default=DEFAULT_QEMU)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='s5m2-isp-', dir='/tmp') as tmp:
         env = {'S5M2_ISP_EXPERIMENTAL': '1', 'S5M2_SENSOR_SYNC': '1'}
+        with machine(args.qemu.resolve(), Path(tmp)) as (q, qmp):
+            # V3.7 reads both channels on each SRO pipe when leaving live view.
+            def sro_pipes(offset):
+                return tuple(q(f'readl {base + offset:#x}') for base in (0x16100000, 0x16108000))
+
+            for offset in (0x3c00, 0x3d00):
+                assert sro_pipes(offset) == (2, 2)
+                q(f'writel {0x16108000 + offset:#x} 1')
+                assert sro_pipes(offset) == (2, 1)
+                q(f'writel {0x16110000 + offset:#x} 2')
+                assert sro_pipes(offset) == (2, 2)
+            for ch in range(8):
+                reg = 0x16007000 + 0x100 * ch
+                assert q(f'readl {reg:#x}') == 2
+            # The stock front end polls each block before returning its buffer.
+            for reg, start, running, stopped in (
+                (0x16007800, 1, 1, 2), (0x162c0004, 1, 3, 2),
+                (0x16240008, 1, 1, 2), (0x16220800, 0x100, 0x100, 0x200),
+                (0x16200200, 1, 1, 2), (0x16100400, 1, 1, 2),
+                (0x16649000, 1, 3, 2), (0x16649400, 1, 3, 2),
+                (0x16641000, 1, 3, 2),
+            ):
+                assert q(f'readl {reg:#x}') == stopped
+                q(f'writel {reg:#x} {start:#x}')
+                assert q(f'readl {reg:#x}') == running
+                q(f'writel {reg:#x} 0')
+                assert q(f'readl {reg:#x}') == stopped
+
+            qmp('cont')
+            check_sensor_p2m(q, qmp)
+            check_r2y(q, qmp)
+            for slot in range(8):
+                reg = 0x16641000 + slot * 0x400
+                assert q(f'readl {reg:#x}') == 2
+                q(f'writel {reg + 4:#x} {0x140 + slot:#x}')
+                q(f'writel {reg + 8:#x} 0x1f80')
+                q(f'writel {reg + 12:#x} 1')
+                q(f'writel {reg:#x} 1')
+            for slot in range(8):
+                reg = 0x16641000 + slot * 0x400
+                assert [q(f'readl {reg + off:#x}') for off in (0, 4, 8, 12)] == [
+                    3, 0x140 + slot, 0x1f80, 1]
+            assert q('readl 0x16649004') == 0
+            assert q('readl 0x16643000') == 0
+
         with machine(args.qemu.resolve(), Path(tmp), env) as (q, qmp):
             check(q, qmp)
             check_buffer_readers(q, qmp)
+            check_sensor_receiver(q, qmp)
             check_sensor_flags(q, qmp)
-    print('PASS: F_B2R/TDNR triggers, frame configuration, zoom ports, reset, '
-          'IEFW SRAM, buffer readers and sensor W1C.')
+    print('PASS: F_B2R/TDNR, R2Y, SRO and SEN.P2M triggers, frame configuration, '
+          'zoom ports, reset, IEFW SRAM, buffer readers, sensor PHY, SLVS-EC and sensor W1C.')
 
 
 if __name__ == '__main__':

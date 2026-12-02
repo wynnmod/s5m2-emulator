@@ -30,6 +30,12 @@ NAND 介质采用原厂升级器的分区边界。固件从第一个分区读取
 
 卡槽 1 默认使用 `work/sd/slot1.raw`。这是首次启动时创建的 4 GiB FAT32 SDHC 镜像，内含 `DCIM/100_PANA/P1000001.JPG`。可用 `--card FILE` 换卡，或用 `--no-card` 空卡槽启动。Loader1 验证器使用 QEMU 快照，运行期间对卡的写入在退出时丢弃。
 
+要测试读卡回放，在上面的验证命令中添加 `--playback`。默认卡含随库测试照片。验证器检查 SD 扇区读取、原厂回放页、照片颜色以及相机绘制的播放图标和计数，保存 `stock-card-playback.ppm`。单用 `--playback --observe` 会停在回放页，同时指定 `--menu` 会从回放返回再打开菜单。
+
+V3.7 启动时，固件在目标 CPU 的 `GICR_NSACR` 中授权了 SGI 15。原先 QEMU 提前丢弃 Linux CPU3 发给 RTOS CPU2 的这个通知。S5M2 的 GIC 模型现按目标 CPU 的授权处理这一类中断。实测 RTOS 启动状态到达阶段 5，卡槽 1 出现 SD 初始化和扇区读取，已有 JPEG 可以回放。[Arm GIC 规范 IHI 0069E 表 9-14](https://documentation-service.arm.com/static/6012f19b4ccc190e5e681252#page=176)
+
+在独立的可写卡上选择照片 P 档、单拍后，原厂键扫收到了半按和全按。退出 QEMU 后检查 FAT32，预置照片的卡只保留原来的一张 JPEG，空卡上没有新 JPEG。另一轮在运行中逐次读取 FAT，实测全按前只有 `DCIM`，全按后约 1.3 秒固件建出 `DCIM/100_PANA`，关机后目录里仍无照片。两张卡均有相机写入的 `PRIVATE` 数据库。快门生成新照片的测试未通过。[影像管线的测试记录](development-notes.md)
+
 | 原厂代码的行为 | 如何核对 |
 | --- | --- |
 | 从 SRAM 开始，写入次核向量 | 运行前检查 `0x08400000` 为零，运行后核对完整的 16 个字节。 |

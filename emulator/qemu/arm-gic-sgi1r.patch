@@ -1,0 +1,41 @@
+--- a/include/hw/intc/arm_gicv3_common.h
++++ b/include/hw/intc/arm_gicv3_common.h
+@@ -234,6 +234,7 @@
+     bool lpi_enable;
+     bool nmi_support;
+     bool security_extn;
++    bool ns_sgi1r_group1s;
+     bool force_8bit_prio;
+     bool irq_reset_nonsecure;
+     bool gicd_no_migration_shift_bug;
+--- a/hw/intc/arm_gicv3_common.c
++++ b/hw/intc/arm_gicv3_common.c
+@@ -612,6 +612,7 @@
+     DEFINE_PROP_BOOL("has-lpi", GICv3State, lpi_enable, 0),
+     DEFINE_PROP_BOOL("has-nmi", GICv3State, nmi_support, 0),
+     DEFINE_PROP_BOOL("has-security-extensions", GICv3State, security_extn, 0),
++    DEFINE_PROP_BOOL("ns-sgi1r-group1s", GICv3State, ns_sgi1r_group1s, false),
+     /*
+      * Compatibility property: force 8 bits of physical priority, even
+      * if the CPU being emulated should have fewer.
+--- a/hw/intc/arm_gicv3_redist.c
++++ b/hw/intc/arm_gicv3_redist.c
+@@ -1166,6 +1166,17 @@
+         grp = GICV3_G0;
+     }
+-
++
++    /*
++     * Arm IHI 0069E Table 9-14: with affinity routing in both states,
++     * a Non-secure ICC_SGI1R write can signal a Secure Group 1 SGI
++     * when the target PE grants this access in GICR_NSACR.
++     */
++    uint32_t are = GICD_CTLR_ARE_S | GICD_CTLR_ARE_NS;
++    if (cs->gic->ns_sgi1r_group1s && ns && grp == GICV3_G1NS &&
++        irqgrp == GICV3_G1 && (cs->gic->gicd_ctlr & are) == are &&
++        !(cs->gic->gicd_ctlr & GICD_CTLR_DS)) {
++        grp = irqgrp;
++    }
+     if (grp != irqgrp) {
+         return;
+     }

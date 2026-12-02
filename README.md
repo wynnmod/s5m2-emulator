@@ -49,7 +49,7 @@ open "work/S5M2 Rear Controls.app"
 
 回放、Q、MENU/SET、DISP.、取消/删除和四向按压都通过 QEMU 传给固件。DISP. 使用键盘 D 切换取景信息。面板的两个旋转按钮借用上下键逐项移动。独立旋转编码器、LVF、AF 模式和 AF ON 的硬件接线仍待实现。
 
-在 Loader1 路径上已读到回放键的固件扫描位。以 `--card work/nand/playback.raw` 挂卡实测时，等待 65 秒仍未进入照片页。下文的 `--camera-ui` 路径已验证读取 JPEG 及返回取景。要让面板连接这个模式，在相机启动命令末尾添加 `--qemu-args -qmp unix:/tmp/s5m2-rear.sock,server=on,wait=off`，再在面板中连接该路径。
+Loader1 和下文的 `--camera-ui` 都已验证从卡槽 1 回放已有 JPEG。Loader1 的冷启动命令与 `--playback` 验证见[原厂启动说明](docs/stock-loader1-boot.md)。要让面板连接 `--camera-ui`，在相机启动命令末尾添加 `--qemu-args -qmp unix:/tmp/s5m2-rear.sock,server=on,wait=off`，再在面板中连接该路径。
 
 ### 回放一张照片
 

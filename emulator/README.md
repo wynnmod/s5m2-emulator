@@ -88,3 +88,13 @@ cp "$d/nand.raw" work/update-nand.raw
 `camera-ui.py` 使用无窗口实例，单独建临时卡，结束后释放自己的进程。分阶段截图、QEMU 输出和独立串口日志默认保存在 `work/lcd-tests/run-*/`。`--output-dir` 可把不同分支结果分开。`--boot-timeout`、`--step-timeout` 单位为秒。遇到无响应先看最后一张截图和同一次运行的日志。 [界面回归实现](tests/camera-ui.py)
 
 需要观察 Linux 或 RTOS 时，可在终端运行 `./emulator/run.sh --camera --display none`。只看 Linux 引导可运行 `./emulator/run.sh --full --timeout 20`。默认串口追加到 `work/qemu-s5m2/run.log`，用 `S5M2_LOG` 可按运行分别记录。观察 LCD 或做菜单操作时用 `--camera-ui`。 [运行观测示例](../docs/firmware-testing.md)
+
+## 验证静照传感器写入 DDR
+
+原厂 V3.7 的 RAW+FINE、L 24M 模式会为一次静照配置四路 SEN.P2M 和 SEN.PWCH。地址转换器使用类别 0 的四个区域，四路共享一段 31,934,464 字节的物理 DDR。每段高 2012 行，宽度依次为 3072、3072、2952、2952。原厂给四个写通道的总线行距为 `0x6400`，给转换器的 DDR 行距为 `0x3e00`。
+
+`S5M2_SEN_RAW_FRAME=/绝对路径/帧文件` 可为一次启动提供一帧。文件从第 0 行开始，顺序保存 **2012 个已完成地址转换的 DDR 行**，每行恰好 `0x3e00` 字节，包括行内填充。输入取自传感器字节编码之后的阶段。Bayer 到该编码的转换、四路编码内部的交错方式以及它与 RW2 文件的对应关系仍待验证。
+
+开启 `S5M2_SENSOR_SYNC=1` 后，接收器的八条 SLVS-EC 通道和 SG0 必须在帧边沿有效。此时模型检查四组 P2M 裁剪、PWCH 目的地址、BR 槽及地址转换区域。只有所有设置匹配且整个物理范围都在 DDR 内，才拷贝整帧，置四路 PWF，并按中断掩码驱动 GIC INTID 180。每次复位后的首次成功传输会消耗这份输入。没有输入、文件过短、停止接收或配置不匹配时，DDR 和完成标志保持原值。
+
+在仓库根目录运行 `python3 emulator/tests/sen-raw-frames.py`。测试比较所有行及前后保护字节，并验证缺少通道、跨越 DDR 边界、W1C 和独立中断使能。测试文件的字节用于验证传输，不代表已解码的照片。原厂从空 SD 卡拍出 JPEG 或 RW2 仍需单独验证。

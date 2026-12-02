@@ -171,6 +171,7 @@ def check_missing_frame(q, shape):
 
 
 def check_vmi(q, qmp, has_input):
+    period = 5000 * 1000 // 96
     # A 100-line frame with 50 clocks per line. The SET strobe latches
     # each compare position, including when the staging addresses later change.
     def flags():
@@ -179,20 +180,20 @@ def check_vmi(q, qmp, has_input):
     def irq():
         return bool(q('readl 0xd000214') & (1 << (181 % 32)))
 
-    for address, value in ((0x16000818, 100), (0x16000828, 50),
+    for address, value in ((0x16000818, 99), (0x16000828, 50),
                            (0x16000130, 0x003c0014), (0x16000140, 25),
                            (0x16000108, 1), (0x1600010c, 1), (0x16000130, 0),
                            (0x160000f8, 0x11), (0x16000800, 1)):
         q(f'writel {address:#x} {value:#x}')
-    q(f'clock_step {PERIOD_NS}')  # Begin a frame without enabling an SG IRQ.
-    first = PERIOD_NS * 1025 // 5000
-    second = PERIOD_NS * 3000 // 5000
+    q(f'clock_step {period}')  # Begin a frame without enabling an SG IRQ.
+    first = 1025 * 1000 // 96
+    second = 3000 * 1000 // 96
     q(f'clock_step {first - 1}')
     assert flags() == 0, 'VMI fired before the programmed column'
     q('clock_step 1')
     assert flags() == int(has_input) and irq() == has_input
     if not has_input:
-        q(f'clock_step {PERIOD_NS}')
+        q(f'clock_step {period}')
         assert flags() == 0
         return
 
@@ -210,19 +211,19 @@ def check_vmi(q, qmp, has_input):
     assert flags() == 0 and not irq()
 
     q('writel 0x160000f8 0x10')
-    q(f'clock_step {PERIOD_NS - second}')
+    q(f'clock_step {period - second}')
     q(f'clock_step {first + 1}')
     assert flags() == 0, 'disabled comparator fired'
     q('writel 0x160000f8 0x11')
     q('writel 0x16000800 0')
-    q(f'clock_step {PERIOD_NS}')
+    q(f'clock_step {period}')
     assert flags() == 0, 'stop left a comparator active'
     q('writel 0x16000130 0x00640064')  # Both marks outside the frame.
     q('writel 0x16000108 1')
     q('writel 0x1600010c 1')
     q('writel 0x16000800 1')
-    q(f'clock_step {PERIOD_NS}')
-    q(f'clock_step {PERIOD_NS - 1}')
+    q(f'clock_step {period}')
+    q(f'clock_step {period - 1}')
     assert flags() == 0
     q('writel 0x16000130 0x003c0014')
     q('writel 0x16000108 1')
@@ -233,8 +234,104 @@ def check_vmi(q, qmp, has_input):
     while q('readl 0x160000f8') and time.monotonic() < deadline:
         time.sleep(.02)
     assert q('readl 0x160000f8') == 0
-    q(f'clock_step {PERIOD_NS}')
+    q(f'clock_step {period}')
     assert flags() == 0 and not irq()
+
+
+def check_sensor_link(q, qmp):
+    # Neither TDNR replay nor a statistics file is attached. Receiver 0's
+    # stream and eight data lanes gate the VMI frame comparison by themselves.
+    period = 5000 * 1000 // 96
+    q('writel 0x16001800 1')  # An unrelated receiver cannot start input 0.
+    q('writel 0x16001938 0xff')
+    q('writel 0x16001904 0x4001')
+    q('writel 0x16001538 0x0f')
+    q('writel 0x16001504 0x4001')
+    check_vmi(q, qmp, False)
+    # Restart SG with the receiver disconnected. Join after line 20 but
+    # before line 60. Only line 60 can still arrive during this frame.
+    q('writel 0x16000800 0')
+    q('writel 0x16000800 1')
+    q(f'clock_step {period}')
+    middle = 2000 * 1000 // 96
+    mark = 3000 * 1000 // 96
+    q(f'clock_step {middle}')
+    q('writel 0x16001538 0xff')
+    q(f'clock_step {mark - middle - 1}')
+    assert q('readl 0x16000100') == 0
+    q('clock_step 1')
+    assert q('readl 0x16000100') == 0x10
+    q('writel 0x16000100 0x10')
+    q('writel 0x16001504 0x8001')
+    q(f'clock_step {period - mark}')
+    q('writel 0x16001504 0x4001')
+    q('writel 0x16001504 0x8001')  # Cancel the pending compares.
+    q(f'clock_step {period}')
+    assert q('readl 0x16000100') == 0
+    q('writel 0x16000800 0')
+    q('writel 0x16001504 0x4001')
+    check_vmi(q, qmp, True)
+
+
+def check_sg_edges(q):
+    period = 5000 * 1000 // 96
+    def status():
+        return q('readl 0x16000164')
+
+    def acknowledge(mask):
+        assert status() == mask
+        assert q('readl 0xd000214') & (1 << (181 % 32))
+        q(f'writel 0x16000164 {mask:#x}')
+        assert status() == 0
+        assert not (q('readl 0xd000214') & (1 << (181 % 32)))
+
+    for channel, polarity, width in ((0, 0, 25), (1, 1, 10)):
+        base = 0x16000800 + 0x100 * channel
+        for offset, value in ((0x0c, polarity << 16), (0x18, 99),
+                              (0x28, 50), (0x1c, width), (0, 1)):
+            q(f'writel {base + offset:#x} {value:#x}')
+    q('writel 0x16000168 0x10000')
+    q('writel 0x16000180 0x50000')  # Five-line SG1 IRQ delay.
+    q('writel 0x16000170 1')
+    q('writel 0x16000174 1')
+    q('writel 0x16000160 0x101')
+    q(f'clock_step {period}')
+    acknowledge(1)
+    five, fifteen, twenty_five = (50 * n * 1000 // 96 for n in (5, 15, 25))
+    q(f'clock_step {five - 1}')
+    assert status() == 0
+    q('clock_step 1')
+    acknowledge(0x100)
+    # Re-arm the opposite edges during this frame, as V3.7 does in its ISR.
+    q('writel 0x16000168 1')
+    q('writel 0x16000170 1')
+    q('writel 0x16000174 1')
+    q(f'clock_step {fifteen - five - 1}')
+    assert status() == 0
+    q('clock_step 1')
+    acknowledge(0x100)
+    q(f'clock_step {twenty_five - fifteen}')
+    acknowledge(1)
+
+    q('writel 0x16000900 0')
+    q('writel 0x16000858 0x100')  # Pulse width expressed in pixel clocks.
+    q('writel 0x1600085c 13')
+    q(f'clock_step {period - twenty_five}')
+    assert status() == 0
+    cycle_width = 13 * 1000 // 96
+    q(f'clock_step {cycle_width - 1}')
+    assert status() == 0
+    q('clock_step 1')
+    acknowledge(1)
+    q(f'clock_step {period - cycle_width}')
+    q('writel 0x16000160 0')
+    q(f'clock_step {cycle_width}')
+    assert status() == 0, 'masked SG edge was delivered'
+    q('writel 0x16000160 1')
+    q(f'clock_step {period - cycle_width}')
+    q('writel 0x16000800 0')
+    q(f'clock_step {period}')
+    assert status() == 0, 'stopped SG generated an edge'
 
 
 def main():
@@ -254,6 +351,12 @@ def main():
             (directory / f'{width}x{height}-p{pitch}.imcomp').write_bytes(b''.join(planes))
         dump = directory / 'dma.bin'
         replay = dict(env, S5M2_TDNR_FRAMES=tmp)
+        with machine(executable, directory, replay) as (q, qmp):
+            qmp('cont')
+            check_sg_edges(q)
+        with machine(executable, directory, env) as (q, qmp):
+            qmp('cont')
+            check_sensor_link(q, qmp)
         for settings, has_input in ((env, False), (replay, True)):
             with machine(executable, directory, settings) as (q, qmp):
                 qmp('cont')

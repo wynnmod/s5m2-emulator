@@ -284,14 +284,26 @@ def check_handoff(qmp, work, output, timeout):
             "guest RTOS published 0xbeefcafe at 0x0840fff0\n")
 
 
-def open_stock_menu(qmp, output):
+def check_stock_ui(qmp, output, *, menu, playback):
     spec = spec_from_file_location("camera_ui", Path(__file__).with_name("camera-ui.py"))
     ui = module_from_spec(spec)
     spec.loader.exec_module(ui)
     camera = ui.Camera(None, output, 35)
     camera.command = qmp
     ui.complete_first_setup(camera, 120)
-    camera.screen("stock-menu", ui.menu_visible, "ret", attempts=3)
+    if playback:
+        camera.wait("Camera services ready", lambda: camera.words(0x4150CD510, 1),
+                    lambda words: words == [5], seconds=90)
+        camera.tap("backspace", .075)
+        camera.wait("Firmware entered playback", camera.osd,
+                    lambda words: words[2] == 0x3001, seconds=90)
+        camera.screen("stock-card-playback", ui.photo_playing, seconds=90)
+        if menu:
+            camera.tap("backspace", .075)
+            camera.wait("Returned to standby", camera.osd,
+                        lambda words: words[2] == 0x1001, seconds=90)
+    if menu:
+        camera.screen("stock-menu", ui.menu_visible, "ret", attempts=3)
 
 
 def verify_loader1(args, work, output):
@@ -319,6 +331,8 @@ def verify_loader1(args, work, output):
     trace = output / "instructions.trace"
     qemu += ["-d", "in_asm,unimp", "-dfilter", f"0x08200000+{body.stat().st_size:#x},0x08400000+0x10,0x40f926000+0x180000,0x400180000+0x80000",
              "-D", trace]
+    if args.playback:
+        qemu += ["-trace", "enable=sdcard_read_block"]
     memory = work / "memory"
     vector = 0x08400000
 
@@ -335,8 +349,8 @@ def verify_loader1(args, work, output):
             time.sleep(0.04)
         else:
             raise RuntimeError("Stock loader1 did not install the expected SRAM vector")
-        if args.menu:
-            open_stock_menu(qmp, output)
+        if args.menu or args.playback:
+            check_stock_ui(qmp, output, menu=args.menu, playback=args.playback)
         else:
             time.sleep(args.loader1_seconds)
         qmp("stop")
@@ -360,9 +374,13 @@ def verify_loader1(args, work, output):
         state = "; first hardware poll exited" if args.loader1_control else ""
         if args.require_handoff:
             state = "; RTOS handoff and decompressed application startup verified"
+        if (args.menu or args.playback) and START_KERNEL not in (output / "uart.log").read_bytes():
+            raise RuntimeError("Camera UI appeared without a stock U-Boot kernel handoff")
+        if args.playback:
+            if not re.search(r"^sdcard_read_block ", lines, re.M):
+                raise RuntimeError("No SD card block reads during Loader1 playback")
+            state += "; fixture photo read from slot 1 and verified on LCD"
         if args.menu:
-            if START_KERNEL not in (output / "uart.log").read_bytes():
-                raise RuntimeError("The LCD menu appeared without a stock U-Boot kernel handoff")
             state += "; stock LCD menu verified"
         if pc == 0x0820209c:
             state += "; firmware reached its shutdown loop"
@@ -382,6 +400,7 @@ def main():
     parser.add_argument("--micon-status", help="three modeled boot-status bytes for Micon command 4e, in hex")
     parser.add_argument("--micon-sram", type=Path, help="local capture of 0x08400000 with the cached Loader1 Micon data")
     parser.add_argument("--menu", action="store_true", help="operate the first-boot dialogs and verify the native menu")
+    parser.add_argument("--playback", action="store_true", help="verify playback of the bundled slot 1 test photo on the stock LCD")
     parser.add_argument("--observe", action="store_true", help="leave the native QEMU window open after observation")
     parser.add_argument("--require-handoff", action="store_true", help="verify both guest-loaded images and break on the stock RTOS entry")
     parser.add_argument("--loader1-ddr", action="store_true", help="enable the functional V3.7 two-channel DDR PHY")
@@ -396,8 +415,10 @@ def main():
         parser.error("Loader1-specific options require --loader1")
     if args.observe and not args.loader1_only:
         parser.error("--observe requires --loader1-only")
-    if args.menu and not (args.require_handoff and args.loader1_only):
-        parser.error("--menu requires --require-handoff and --loader1-only")
+    if (args.menu or args.playback) and not (args.require_handoff and args.loader1_only):
+        parser.error("stock UI checks require --require-handoff and --loader1-only")
+    if args.playback and args.no_card:
+        parser.error("--playback requires the slot 1 test photo")
     if args.micon_status is not None and (not args.micon_sram or not re.fullmatch("[a-fA-F0-9]{6}", args.micon_status)):
         parser.error("--micon-status requires six hex digits and --micon-sram")
     if args.require_handoff and not args.loader1_ddr:
