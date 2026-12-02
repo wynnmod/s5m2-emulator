@@ -99,3 +99,5 @@ cp "$d/nand.raw" work/update-nand.raw
 
 在仓库根目录运行 `python3 emulator/tests/sen-raw-frames.py`。测试比较所有行及前后保护字节，并验证缺少通道、跨越 DDR 边界、W1C 和独立中断使能。测试文件的字节用于验证传输，不代表已解码的照片。原厂从空 SD 卡拍出 JPEG 或 RW2 仍需单独验证。
 静照用的 TDNR 传输可以用 `S5M2_ISP_EXPERIMENTAL=1 S5M2_TDNR_FRAMES=/绝对路径/目录` 测试。目录中的 `2008x1344-p3584.yc` 先存 Y 平面，再存色度平面。每个平面 1344 行，每行 3584 字节，含填充。模型为该测试输入单独映射原厂请求的两个高地址。仅当固件配置匹配且传感器接收器运行时，才写入整帧和触发完成中断。真机高地址的实际内存后端和内部像素编码仍待确认。用 `python3 emulator/tests/tdnr-frames.py` 检查整个地址范围、传输字节及中断。
+
+静照 SRO 写回可用 `S5M2_SRO_RAW_OUTPUT=/绝对路径/帧文件` 配合 `S5M2_SEN_RAW_FRAME` 验证。这个测试入口接收完成 RAW 解码和 SRO 处理后的字节。文件共 49,122,048 字节，按 2004 行排列，每行依次保存通道 0、1 各 12,256 字节，无行内填充。QEMU 先核对 PRCH 读取的编码源与配对输入完全相同，再按原厂配置把两路输出写到 DDR，保留通道和行之间的填充。两路目的地址均需有效。可执行 `python3 emulator/tests/isp-registers.py` 核对每行写回、边界和中断。原厂芯片内部的 RAW 解码和像素校正仍待还原。

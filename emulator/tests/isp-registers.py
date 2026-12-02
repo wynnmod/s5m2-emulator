@@ -200,17 +200,13 @@ def check_sro(q, qmp):
         assert q(f'readl {base + pwch0 + enable:#x}') == 0
 
 
-def check_sro_prch(q, qmp):
-    source = 0x403800000
+def configure_sro_reader(q, source, channel, lines):
     bus = source * 2
-    reader = 0x16651400
+    reader = 0x16651000 + channel * 0x400
     desc = reader + 0x200
-    prch = 0x1610c900  # SRO pipe 1, PRCH channel 1.
-    m2p = 0x1610c100
-    pending = 0xd000214
-    irq1 = 1 << (190 % 32)
-    irq0 = 1 << (187 % 32)
-    pitch, packed_pitch, lines = 0x6400, 0x3e00, 4
+    prch = 0x1610c800 + channel * 0x100
+    m2p = 0x1610c000 + channel * 0x100
+    pitch, packed_pitch = 0x6400, 0x3e00
 
     q(f'writeq {desc + 0x10:#x} {bus:#x}')
     q(f'writeq {desc + 0x20:#x} {source:#x}')
@@ -218,15 +214,25 @@ def check_sro_prch(q, qmp):
                           (0x28, packed_pitch * lines), (0x2c, packed_pitch),
                           (0x44, lines << 16 | 0xc3c)):
         q(f'writel {desc + offset:#x} {value:#x}')
-    q(f'writel {reader + 8:#x} 0x2101')
+    q(f'writel {reader + 8:#x} {0x2100 | channel:#x}')
     q(f'writel {reader + 12:#x} 1')
     q(f'writel {reader:#x} 1')
 
-    q(f'writel {source:#x} 0x779a1053')
-    q(f'writeq {prch + 0x40:#x} {bus + pitch // 2:#x}')
+    q(f'writeq {prch + 0x40:#x} {bus + channel * pitch // 2:#x}')
     q(f'writel {prch + 0x0c:#x} 0x203')
     q(f'writel {prch + 0x80:#x} {pitch:#x}')
     q(f'writel {prch + 0x84:#x} {lines}')
+    return prch, m2p, desc
+
+
+def check_sro_prch(q, qmp):
+    source = 0x403800000
+    pending = 0xd000214
+    irq1 = 1 << (190 % 32)
+    irq0 = 1 << (187 % 32)
+    prch, m2p, desc = configure_sro_reader(q, source, 1, 4)
+
+    q(f'writel {source:#x} 0x779a1053')
     q(f'writel {prch:#x} 1')
     assert q(f'readl {prch + 0x14:#x}') == 0
     q(f'writel {m2p:#x} 1')
@@ -244,7 +250,7 @@ def check_sro_prch(q, qmp):
     assert q(f'readl {prch + 0x14:#x}') == 0
 
     q(f'writel {prch:#x} 2')
-    q(f'writeq {desc + 0x20:#x} {0x423700000 - packed_pitch:#x}')
+    q(f'writeq {desc + 0x20:#x} {0x423700000 - 0x3e00:#x}')
     q(f'writel {prch:#x} 1')
     assert q(f'readl {prch + 0x14:#x}') == 0
     assert q(f'readl {pending:#x}') & (irq0 | irq1) == 0
@@ -260,6 +266,92 @@ def check_sro_prch(q, qmp):
     assert q(f'readl {prch:#x}') == 2
     assert q(f'readl {prch + 0x14:#x}') == 0
     assert q(f'readl {pending:#x}') & (irq0 | irq1) == 0
+
+
+def check_sro_pwch(executable, directory):
+    source, dest = 0x403800000, 0x407000000
+    pitch, row_bytes, lines = 0x6400, 0xbf8 * 4, 0x7d4
+    source_file = directory / 'sro-test-source'
+    pixels = directory / 'sro-test-pixels'
+    dump = directory / 'sro-test-ddr'
+    with source_file.open('wb') as frame:
+        frame.write(b'\x55')
+        frame.truncate(0x3e00 * 2012)
+    rows = tuple((row.to_bytes(2, 'little') * (row_bytes // 2),
+                  (row ^ 0x6400).to_bytes(2, 'little') * (row_bytes // 2))
+                 for row in range(lines))
+    with pixels.open('wb') as frame:
+        for left, right in rows:
+            frame.write(left)
+            frame.write(right)
+    env = {'S5M2_SEN_RAW_FRAME': str(source_file), 'S5M2_SRO_RAW_OUTPUT': str(pixels)}
+    with machine(executable, directory, env) as (q, qmp):
+        qmp('cont')
+        prch = []
+        pwch = []
+        for channel in (0, 1):
+            reader, m2p, _ = configure_sro_reader(q, source, channel, 2012)
+            prch.append(reader)
+            p2m = 0x1610bc00 + 0x100 * channel
+            writer = 0x1610be00 + 0x100 * channel
+            pwch.append(writer)
+            for offset, value in ((4, 1), (8, 0x300), (0xc, 0x800),
+                                  (0x14, 0xffff), (0x18, 0xce), (0x50, 4),
+                                  (0x54, 8), (0x58, lines), (0x5c, 0xbf8), (0, 1)):
+                q(f'writel {p2m + offset:#x} {value:#x}')
+            q(f'writeq {writer + 0x40:#x} {dest + channel * pitch // 2:#x}')
+            for offset, value in ((4, 1), (0xc, 0x203), (0x80, pitch), (0, 1)):
+                q(f'writel {writer + offset:#x} {value:#x}')
+            q(f'writel {m2p:#x} 1')
+
+        def transfers():
+            return tuple(q(f'readl {p + 0x20:#x}') for p in pwch)
+
+        for address in (dest - 1, dest, dest + row_bytes, dest + pitch * lines):
+            q(f'writeb {address:#x} 0x91')
+        for reader in prch:
+            q(f'writel {reader:#x} 1')
+        assert transfers() == (0, 0)
+        assert q(f'readb {dest:#x}') == 0x91
+        # Restart with the matched encoded input to enable both writes.
+        for reader in prch:
+            q(f'writel {reader:#x} 2')
+        q(f'writeb {source:#x} 0x55')
+        q(f'writel {prch[0]:#x} 1')
+        assert transfers() == (0, 0)
+        q(f'writel {prch[1]:#x} 1')
+        assert transfers() == (1, 1)
+        irq = 1 << (190 % 32)
+        assert not q('readl 0xd000214') & irq
+        for writer in pwch:
+            q(f'writel {writer + 0x1c:#x} 1')
+        assert q('readl 0xd000214') & irq
+        q(f'writel {pwch[0] + 0x20:#x} 1')
+        assert transfers() == (0, 1)
+        assert q('readl 0xd000214') & irq
+        q(f'writel {pwch[1] + 0x20:#x} 1')
+        assert not q('readl 0xd000214') & irq
+        qmp('pmemsave', val=dest, size=pitch * lines, filename=str(dump))
+        data = dump.read_bytes()
+        for row, (left, right) in enumerate(rows):
+            start = row * pitch
+            right_start = start + pitch // 2
+            assert data[start:start + row_bytes] == left
+            assert data[right_start:right_start + row_bytes] == right
+        for address in (dest - 1, dest + row_bytes, dest + pitch * lines):
+            assert q(f'readb {address:#x}') == 0x91
+
+        for reader in prch:
+            q(f'writel {reader:#x} 2')
+        end = 0x423700000
+        bad_dest = end - (lines - 1) * pitch - pitch // 2
+        q(f'writeq {pwch[0] + 0x40:#x} {bad_dest:#x}')
+        q(f'writeq {pwch[1] + 0x40:#x} {bad_dest + pitch // 2:#x}')
+        q(f'writeb {bad_dest:#x} 0x91')
+        for reader in prch:
+            q(f'writel {reader:#x} 1')
+        assert transfers() == (0, 0)
+        assert q(f'readb {bad_dest:#x}') == 0x91
 
 
 def check_buffer_readers(q, qmp):
@@ -416,7 +508,8 @@ def main():
             check_buffer_readers(q, qmp)
             check_sensor_receiver(q, qmp)
             check_sensor_flags(q, qmp)
-    print('PASS: F_B2R/TDNR, R2Y, SRO PRCH and SEN.P2M, frame configuration, '
+        check_sro_pwch(args.qemu.resolve(), Path(tmp))
+    print('PASS: F_B2R/TDNR, R2Y, SRO DMA and SEN.P2M, frame configuration, '
           'zoom ports, reset, IEFW SRAM, buffer readers, sensor PHY, SLVS-EC and sensor W1C.')
 
 
