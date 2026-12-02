@@ -1711,6 +1711,15 @@ typedef struct S5M2RszBank {
 /* TDNR and LTM expose two individually readable pipes and a broadcast port. */
 #define S5M2_ISP_PIPES 2
 #define S5M2_ISP_MAX_TRIGGERS 36
+#define S5M2_SRO_PWCH_BASE 0x3e00
+#define S5M2_SRO_PWCH_STRIDE 0x100
+#define S5M2_SRO_TOP_INT_FLAG 0x30
+#define S5M2_SRO_PWCH_INT_FLAG 0x20
+
+typedef struct S5M2SroRegisters {
+    uint32_t top[0x64 / 4];
+    uint32_t pwch[2][0x84 / 4];
+} S5M2SroRegisters;
 
 typedef struct S5M2IspTriggers {
     MemoryRegion mmio;
@@ -1719,6 +1728,7 @@ typedef struct S5M2IspTriggers {
     const unsigned *offsets;
     size_t count;
     bool running[S5M2_ISP_PIPES][S5M2_ISP_MAX_TRIGGERS];
+    S5M2SroRegisters *sro_registers;
 } S5M2IspTriggers;
 
 #define S5M2_TDNR_STRIDE 0x1000
@@ -2169,6 +2179,7 @@ typedef struct S5M2MachineState {
     S5M2IspTriggers b2r;
     S5M2IspTriggers b2b;
     S5M2IspTriggers sro;
+    S5M2SroRegisters sro_registers[S5M2_ISP_PIPES];
     S5M2IspTriggers r2y[2];
     S5M2IspTriggers sen_filters;
     S5M2BufferReader buffer_reader0;
@@ -4783,6 +4794,34 @@ static unsigned s5m2_isp_trigger_shift(const S5M2IspTriggers *block, unsigned re
     return block->layout == ISP_TRG_B2R && reg == 0x800 ? 8 : 0;
 }
 
+static uint32_t *s5m2_sro_register(S5M2SroRegisters *sro, unsigned offset)
+{
+    switch (offset) {
+    case 0x10 ... 0x1c:
+    case 0x28 ... S5M2_SRO_TOP_INT_FLAG:
+    case 0x4c:
+    case 0x50:
+    case 0x60:
+        return &sro->top[offset / 4];
+    }
+
+    unsigned channel_offset = offset - S5M2_SRO_PWCH_BASE;
+    unsigned channel = channel_offset / S5M2_SRO_PWCH_STRIDE;
+    unsigned reg = channel_offset % S5M2_SRO_PWCH_STRIDE;
+
+    if (channel >= ARRAY_SIZE(sro->pwch)) {
+        return NULL;
+    }
+    switch (reg) {
+    case 0x04 ... 0x0c:
+    case 0x14 ... S5M2_SRO_PWCH_INT_FLAG:
+    case 0x40 ... 0x80:
+        return &sro->pwch[channel][reg / 4];
+    default:
+        return NULL;
+    }
+}
+
 static uint64_t s5m2_isp_trigger_read(void *opaque, hwaddr off, unsigned size)
 {
     S5M2IspTriggers *block = opaque;
@@ -4795,6 +4834,11 @@ static uint64_t s5m2_isp_trigger_read(void *opaque, hwaddr off, unsigned size)
                 return (block->running[pipe][i] ? 1u : 2u) <<
                        s5m2_isp_trigger_shift(block, reg);
             }
+        }
+        if (block->sro_registers) {
+            uint32_t *value = s5m2_sro_register(&block->sro_registers[pipe], reg);
+
+            return value ? *value : 0;
         }
     }
     return 0;
@@ -4818,6 +4862,23 @@ static void s5m2_isp_trigger_write(void *opaque, hwaddr off, uint64_t value,
             return;
         }
     }
+
+    if (block->sro_registers) {
+        bool clear = reg == S5M2_SRO_TOP_INT_FLAG ||
+                     reg == S5M2_SRO_PWCH_BASE + S5M2_SRO_PWCH_INT_FLAG ||
+                     reg == S5M2_SRO_PWCH_BASE + S5M2_SRO_PWCH_STRIDE +
+                            S5M2_SRO_PWCH_INT_FLAG;
+
+        for (unsigned j = 0; j < S5M2_ISP_PIPES; j++) {
+            if (pipe == j || pipe == S5M2_ISP_PIPES) {
+                uint32_t *slot = s5m2_sro_register(&block->sro_registers[j], reg);
+
+                if (slot) {
+                    *slot = clear ? *slot & ~(uint32_t)value : value;
+                }
+            }
+        }
+    }
 }
 
 static const MemoryRegionOps s5m2_isp_trigger_ops = {
@@ -4827,11 +4888,24 @@ static const MemoryRegionOps s5m2_isp_trigger_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+/* SRO TOP control and PWCH destination addresses also use 64-bit accesses. */
+static const MemoryRegionOps s5m2_sro_ops = {
+    .read = s5m2_isp_trigger_read,
+    .write = s5m2_isp_trigger_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
 static void s5m2_isp_trigger_reset(void *opaque)
 {
     S5M2IspTriggers *block = opaque;
 
     memset(block->running, 0, sizeof(block->running));
+    if (block->sro_registers) {
+        memset(block->sro_registers, 0,
+               S5M2_ISP_PIPES * sizeof(*block->sro_registers));
+    }
 }
 
 static void s5m2_tdnr_irq(S5M2Tdnr *tdnr, unsigned pipe)
@@ -5140,12 +5214,14 @@ static void s5m2_create_isp_triggers(S5M2MachineState *s,
                                      const unsigned *offsets, size_t count)
 {
     unsigned ports = dual_pipe ? S5M2_ISP_PIPES + 1 : 1;
+    const MemoryRegionOps *ops = block->sro_registers ?
+                                 &s5m2_sro_ops : &s5m2_isp_trigger_ops;
 
     assert(count <= S5M2_ISP_MAX_TRIGGERS);
     block->pipe_stride = stride;
     block->offsets = offsets;
     block->count = count;
-    memory_region_init_io(&block->mmio, OBJECT(s), &s5m2_isp_trigger_ops, block,
+    memory_region_init_io(&block->mmio, OBJECT(s), ops, block,
                           name, ports * stride);
     memory_region_add_subregion(sysmem, base, &block->mmio);
     qemu_register_reset(s5m2_isp_trigger_reset, block);
@@ -5277,6 +5353,7 @@ static void s5m2_create_isp_pipeline(S5M2MachineState *s, MemoryRegion *sysmem)
     s5m2_create_isp_triggers(s, &s->b2b, sysmem, "s5m2.b2b",
                              0x16200000, 0x8000, true,
                              b2b, ARRAY_SIZE(b2b));
+    s->sro.sro_registers = s->sro_registers;
     s5m2_create_isp_triggers(s, &s->sro, sysmem, "s5m2.sro",
                              0x16100000, 0x8000, true,
                              sro, ARRAY_SIZE(sro));
@@ -6892,6 +6969,7 @@ static void s5m2_machine_finalize(Object *obj)
         qemu_unregister_reset(s5m2_br_reset, &s->buffer_reader0);
         qemu_unregister_reset(s5m2_br_reset, &s->buffer_reader1);
         qemu_unregister_reset(s5m2_br_reset, &s->buffer_reader2);
+        qemu_unregister_reset(s5m2_isp_trigger_reset, &s->sro);
         for (unsigned pipe = 0; pipe < ARRAY_SIZE(s->r2y); pipe++) {
             qemu_unregister_reset(s5m2_isp_trigger_reset, &s->r2y[pipe]);
         }

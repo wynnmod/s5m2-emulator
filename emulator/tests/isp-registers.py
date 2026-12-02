@@ -166,6 +166,40 @@ def check_r2y(q, qmp):
     assert all(q(f'readl {reg:#x}') == 2 for reg in regs)
 
 
+def check_sro(q, qmp):
+    first, second, broadcast = 0x16100000, 0x16108000, 0x16110000
+    control, pwch0, pwch1 = 0x10, 0x3e00, 0x3f00
+    address, enable, flags = 0x40, 0x1c, 0x20
+
+    q(f'writeq {second + control:#x} 0x100100010')
+    assert q(f'readq {second + control:#x}') == 0x100100010
+    assert q(f'readq {first + control:#x}') == 0
+    q(f'writel {second + control:#x} 0x100011')
+    assert q(f'readq {second + control:#x}') == 0x100100011
+
+    q(f'writeq {second + pwch0 + address:#x} 0x48e834c80')
+    q(f'writeq {second + pwch1 + address:#x} 0x48e837e80')
+    assert q(f'readq {second + pwch0 + address:#x}') == 0x48e834c80
+    assert q(f'readq {second + pwch1 + address:#x}') == 0x48e837e80
+    assert q(f'readq {first + pwch0 + address:#x}') == 0
+
+    q(f'writel {broadcast + pwch0 + enable:#x} 0x111')
+    q(f'writel {second + pwch0 + flags:#x} 0x111')
+    for base in (first, second):
+        assert q(f'readl {base + pwch0 + enable:#x}') == 0x111
+        assert q(f'readl {base + pwch1 + enable:#x}') == 0
+        assert q(f'readl {base + pwch0 + flags:#x}') == 0
+
+    qmp('system_reset')
+    deadline = time.monotonic() + 5
+    while q(f'readq {second + control:#x}') and time.monotonic() < deadline:
+        time.sleep(.02)
+    for base in (first, second):
+        assert q(f'readq {base + control:#x}') == 0
+        assert q(f'readq {base + pwch0 + address:#x}') == 0
+        assert q(f'readl {base + pwch0 + enable:#x}') == 0
+
+
 def check_buffer_readers(q, qmp):
     # V3.7's table gives 0x16688000 for category 9. Its observed buffer 0
     # uses the same trigger and three parameter words as category 1.
@@ -277,6 +311,7 @@ def main():
             qmp('cont')
             check_sensor_p2m(q, qmp)
             check_r2y(q, qmp)
+            check_sro(q, qmp)
             for slot in range(8):
                 reg = 0x16641000 + slot * 0x400
                 assert q(f'readl {reg:#x}') == 2
