@@ -460,6 +460,20 @@ def check_sro_pwch(executable, directory):
             assert data[start:start + window2_row_bytes] == left
             assert data[right_start:right_start + window2_row_bytes] == right
 
+        for channel, reader in enumerate(prch):
+            output_address = dest + channel * pitch // 2
+            q(f'writel {reader:#x} 2')
+            q(f'writel {reader + 0x14:#x} 1')
+            q(f'writeq {reader + 0x40:#x} {output_address + 0x100:#x}')
+            q(f'writel {reader + 0x84:#x} {lines}')
+            q(f'writel {reader + 0x88:#x} 0x18dc')
+            q(f'writel {reader:#x} 1')
+            assert q(f'readl {reader + 0x14:#x}') == 0
+            q(f'writel {reader:#x} 2')
+            q(f'writeq {reader + 0x40:#x} {output_address:#x}')
+            q(f'writel {reader:#x} 1')
+            assert q(f'readl {reader + 0x14:#x}') == 1
+
 
 def check_buffer_readers(q, qmp):
     # V3.7's table gives 0x16688000 for category 9. Its observed buffer 0

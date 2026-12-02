@@ -1761,6 +1761,7 @@ typedef struct S5M2SroRegisters {
     GBytes *raw[S5M2_SRO_RAW_CHANNELS];
     unsigned raw_read_x[S5M2_SRO_RAW_CHANNELS];
     unsigned raw_read_width[S5M2_SRO_RAW_CHANNELS];
+    uint64_t output_addresses[ARRAY_SIZE(s5m2_sro_windows)][S5M2_SRO_RAW_CHANNELS];
     bool written;
 } S5M2SroRegisters;
 
@@ -4979,9 +4980,41 @@ static void s5m2_sro_top_irq(S5M2MachineState *s, unsigned pipe)
     s5m2_rtos_peripheral_irq(s, intids[pipe] - S5M2_GIC_INTERNAL, !!pending);
 }
 
-/* PRCH reads the encoded DDR stream selected by a category 2 bus descriptor.
- * Each still-image view shares the DDR allocation. The end of the memory
- * read can be reported before downstream processing writes a result. */
+/* PRCH can also read the rows written by a preceding pass directly from DDR. */
+static bool s5m2_sro_read_output(S5M2SroRegisters *sro, unsigned channel,
+                                 const uint8_t *ddr, uint64_t address,
+                                 uint64_t capacity)
+{
+    const uint32_t *prch = sro->prch[channel];
+    uint32_t row_bytes = prch[0x88 / 4];
+    uint64_t span = (uint64_t)(S5M2_SRO_OUTPUT_LINES - 1) * SEN_RAW_BUS_PITCH +
+                    row_bytes;
+
+    if (prch[0x80 / 4] != SEN_RAW_BUS_PITCH || prch[0x84 / 4] != S5M2_SRO_OUTPUT_LINES ||
+        !row_bytes || address < S5M2_RAM_BASE || span > capacity ||
+        address - S5M2_RAM_BASE > capacity - span) {
+        return false;
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(s5m2_sro_windows); i++) {
+        if (address == sro->output_addresses[i][channel] &&
+            row_bytes <= s5m2_sro_windows[i].write_width * 4) {
+            const uint8_t *src = ddr + (address - S5M2_RAM_BASE);
+            size_t length = (size_t)row_bytes * S5M2_SRO_OUTPUT_LINES;
+            uint8_t *rows = g_malloc(length);
+
+            for (unsigned row = 0; row < S5M2_SRO_OUTPUT_LINES; row++) {
+                memcpy(rows + row * row_bytes, src + row * SEN_RAW_BUS_PITCH, row_bytes);
+            }
+            sro->raw[channel] = g_bytes_new_take(rows, length);
+            sro->raw_read_width[channel] = 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Encoded input uses the category 2 bus descriptor. The two views share one
+ * DDR allocation, so each captures the whole encoded frame for matching. */
 static void s5m2_sro_read_raw(S5M2MachineState *s, unsigned pipe, unsigned channel)
 {
     S5M2SroRegisters *sro = &s->sro_registers[pipe];
@@ -4992,9 +5025,15 @@ static void s5m2_sro_read_raw(S5M2MachineState *s, unsigned pipe, unsigned chann
     uint32_t lines = prch[0x84 / 4];
     uint64_t bus_bytes = (uint64_t)pitch * lines;
     uint64_t capacity = memory_region_size(ram);
+    const uint8_t *ddr = memory_region_get_ram_ptr(ram);
 
     if (sro->raw[channel] || prch[0x0c / 4] != 0x203 ||
         !address || !pitch || !lines) {
+        return;
+    }
+    if (s5m2_sro_read_output(sro, channel, ddr, address, capacity)) {
+        sro->prch[channel][S5M2_SRO_PRCH_INT_FLAG / 4] |= S5M2_SRO_PRCH_DONE;
+        s5m2_sro_irq(s, pipe);
         return;
     }
     for (unsigned slot = 0; slot < S5M2_BR_BUFFERS; slot++) {
@@ -5021,8 +5060,6 @@ static void s5m2_sro_read_raw(S5M2MachineState *s, unsigned pipe, unsigned chann
             source - S5M2_RAM_BASE > capacity - length) {
             continue;
         }
-
-        uint8_t *ddr = memory_region_get_ram_ptr(ram);
 
         sro->raw[channel] = g_bytes_new(ddr + (source - S5M2_RAM_BASE), length);
         sro->raw_read_x[channel] = read_x;
@@ -5141,6 +5178,8 @@ static void s5m2_sro_write_raw(S5M2IspTriggers *block, unsigned pipe)
     memory_region_set_dirty(ram, offsets[0], offsets[1] - offsets[0] + span);
     sro->written = true;
     for (unsigned channel = 0; channel < S5M2_SRO_RAW_CHANNELS; channel++) {
+        sro->output_addresses[window - s5m2_sro_windows][channel] =
+            S5M2_RAM_BASE + offsets[channel];
         sro->pwch[channel][S5M2_SRO_PWCH_INT_FLAG / 4] |= S5M2_SRO_PWCH_DONE;
     }
     if (akick_running) {
