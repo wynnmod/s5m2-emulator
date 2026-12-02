@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the V3.7 image pipeline's trigger fields and IEFW SRAM without firmware."""
+"""Check V3.7 image pipeline registers, DMA and IEFW SRAM without firmware."""
 
 import argparse
 from pathlib import Path
@@ -335,9 +335,14 @@ def check_sro_prch(q, qmp):
 def check_sro_pwch(executable, directory):
     source, dest = 0x403800000, 0x407000000
     pitch, row_bytes, lines = 0x6400, 0xbf8 * 4, 0x7d4
+    ltm = 0x16242000
+    ltm_plane = 0x3200 * 4008
+    ltm_output = 0x5f95c4000
+    ltm_irq = 1 << (174 % 32)
     source_file = directory / 'sro-test-source'
     pixels = directory / 'sro-test-pixels'
     window2 = directory / 'sro-test-window2'
+    yc = directory / 'ltm-test-yc'
     dump = directory / 'sro-test-ddr'
     with source_file.open('wb') as frame:
         frame.write(b'\x55')
@@ -358,8 +363,14 @@ def check_sro_pwch(executable, directory):
         for left, right in window2_rows:
             frame.write(left)
             frame.write(right)
+    with yc.open('wb') as frame:
+        for plane, markers in enumerate((b'Yy', b'Cc')):
+            frame.seek(plane * ltm_plane)
+            frame.write(markers[:1])
+            frame.seek((plane + 1) * ltm_plane - 1)
+            frame.write(markers[1:])
     env = {'S5M2_SEN_RAW_FRAME': str(source_file), 'S5M2_SRO_RAW_OUTPUT': str(pixels),
-           'S5M2_SRO_RAW_OUTPUT_WINDOW2': str(window2)}
+           'S5M2_SRO_RAW_OUTPUT_WINDOW2': str(window2), 'S5M2_LTM_YC_FRAME': str(yc)}
     with machine(executable, directory, env) as (q, qmp):
         qmp('cont')
         prch = []
@@ -491,6 +502,14 @@ def check_sro_pwch(executable, directory):
             assert data[start:start + window2_row_bytes] == left
             assert data[right_start:right_start + window2_row_bytes] == right
 
+        for reader in prch:
+            q(f'writel {reader:#x} 2')
+        for offset, address in ((0x860, dest), (0x868, dest),
+                                (0x870, ltm_output), (0x878, ltm_output + ltm_plane)):
+            q(f'writeq {ltm + offset:#x} {address:#x}')
+        for offset, value in ((0x888, 4008), (0x8c0, 0x3200), (0x8c8, 0x3200), (0x808, 1)):
+            q(f'writel {ltm + offset:#x} {value:#x}')
+        assert q(f'readl {ltm + 0x81c:#x}') == 0
         for channel, reader in enumerate(prch):
             output_address = dest + channel * pitch // 2
             q(f'writel {reader:#x} 2')
@@ -504,6 +523,41 @@ def check_sro_pwch(executable, directory):
             q(f'writeq {reader + 0x40:#x} {output_address:#x}')
             q(f'writel {reader:#x} 1')
             assert q(f'readl {reader + 0x14:#x}') == 1
+            if channel == 0:
+                assert q(f'readl {ltm + 0x81c:#x}') == 0
+                assert q(f'readb {ltm_output:#x}') == 0
+
+        assert q(f'readl {ltm + 0x81c:#x}') == 1
+        assert q(f'readl {ltm - 0x2000 + 0x81c:#x}') == 0
+        assert not q('readl 0xd000214') & ltm_irq
+        q(f'writel {ltm + 0x818:#x} 1')
+        assert q('readl 0xd000214') & ltm_irq
+        q(f'writel {ltm + 0x81c:#x} 2')
+        assert q('readl 0xd000214') & ltm_irq
+        q(f'writel {ltm + 0x81c:#x} 1')
+        assert not q('readl 0xd000214') & ltm_irq
+        q(f'writel {ltm + 0x808:#x} 1')
+        assert q(f'readl {ltm + 0x81c:#x}') == 0
+        qmp('pmemsave', val=ltm_output, size=2 * ltm_plane, filename=str(dump))
+        with yc.open('rb') as expected, dump.open('rb') as actual:
+            for chunk in iter(lambda: expected.read(1 << 20), b''):
+                assert actual.read(len(chunk)) == chunk
+            assert actual.read(1) == b''
+
+        q(f'writel {ltm + 0x808:#x} 2')
+        q(f'writeq {ltm + 0x878:#x} {ltm_output + ltm_plane + 4:#x}')
+        q(f'writel {ltm + 0x808:#x} 1')
+        assert q(f'readl {ltm + 0x81c:#x}') == 0
+        q(f'writel {ltm + 0x808:#x} 2')
+        q(f'writeq {ltm + 0x878:#x} {ltm_output + ltm_plane:#x}')
+        q(f'writel {ltm + 0x808:#x} 1')
+        assert q('readl 0xd000214') & ltm_irq
+        qmp('system_reset')
+        deadline = time.monotonic() + 5
+        while q(f'readl {ltm + 0x81c:#x}') and time.monotonic() < deadline:
+            time.sleep(.02)
+        assert q(f'readl {ltm + 0x81c:#x}') == 0
+        assert not q('readl 0xd000214') & ltm_irq
 
 
 def check_buffer_readers(q, qmp):
@@ -662,7 +716,7 @@ def main():
             check_sensor_receiver(q, qmp)
             check_sensor_flags(q, qmp)
         check_sro_pwch(args.qemu.resolve(), Path(tmp))
-    print('PASS: F_B2R/TDNR, R2Y, SRO DMA and SEN.P2M, frame configuration, '
+    print('PASS: F_B2R/TDNR, R2Y, SRO and LTM DMA, SEN.P2M, frame configuration, '
           'zoom ports, reset, IEFW SRAM, buffer readers, sensor PHY, SLVS-EC and sensor W1C.')
 
 

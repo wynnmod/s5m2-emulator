@@ -1761,6 +1761,7 @@ typedef struct S5M2SroRegisters {
     GBytes *raw[S5M2_SRO_RAW_CHANNELS];
     unsigned raw_read_x[S5M2_SRO_RAW_CHANNELS];
     unsigned raw_read_width[S5M2_SRO_RAW_CHANNELS];
+    uint64_t direct_read_address[S5M2_SRO_RAW_CHANNELS];
     uint64_t output_addresses[ARRAY_SIZE(s5m2_sro_windows)][S5M2_SRO_RAW_CHANNELS];
     bool written;
 } S5M2SroRegisters;
@@ -1783,9 +1784,18 @@ typedef struct S5M2IspTriggers {
 #define S5M2_LTM_MAIN_TRIGGER 0x808
 #define S5M2_LTM_INT_ENABLE 0x818
 #define S5M2_LTM_INT_FLAG 0x81c
+#define S5M2_LTM_FINFL BIT(0)
+#define S5M2_LTM_STILL_BASE 0x5f95c4000ULL
+#define S5M2_LTM_STILL_PITCH 0x3200
+#define S5M2_LTM_STILL_ROWS 4008
+#define S5M2_LTM_STILL_PLANE (S5M2_LTM_STILL_PITCH * S5M2_LTM_STILL_ROWS)
 
 typedef struct S5M2Ltm {
     MemoryRegion mmio;
+    MemoryRegion still_ram;
+    struct S5M2MachineState *machine;
+    uint8_t *frame;
+    bool written[S5M2_ISP_PIPES];
     uint32_t regs[S5M2_ISP_PIPES][0x1000 / 4];
 } S5M2Ltm;
 
@@ -5019,11 +5029,14 @@ static bool s5m2_sro_read_output(S5M2SroRegisters *sro, unsigned channel,
             }
             sro->raw[channel] = g_bytes_new_take(rows, length);
             sro->raw_read_width[channel] = 0;
+            sro->direct_read_address[channel] = address;
             return true;
         }
     }
     return false;
 }
+
+static void s5m2_ltm_complete(S5M2MachineState *s, unsigned pipe);
 
 /* Encoded input uses the category 2 bus descriptor. The two views share one
  * DDR allocation, so each captures the whole encoded frame for matching. */
@@ -5046,6 +5059,7 @@ static void s5m2_sro_read_raw(S5M2MachineState *s, unsigned pipe, unsigned chann
     if (s5m2_sro_read_output(sro, channel, ddr, address, capacity)) {
         sro->prch[channel][S5M2_SRO_PRCH_INT_FLAG / 4] |= S5M2_SRO_PRCH_DONE;
         s5m2_sro_irq(s, pipe);
+        s5m2_ltm_complete(s, pipe);
         return;
     }
     for (unsigned slot = 0; slot < S5M2_BR_BUFFERS; slot++) {
@@ -5099,6 +5113,7 @@ static void s5m2_sro_update_reader(S5M2IspTriggers *block, unsigned pipe,
 
     if (!running && read_port) {
         g_clear_pointer(&s->sro_registers[pipe].raw[channel], g_bytes_unref);
+        s->sro_registers[pipe].direct_read_address[channel] = 0;
     } else if (running &&
                s5m2_isp_trigger_read(block, base + S5M2_SRO_PRCH_BASE +
                                      channel_offset, 4) == 1 &&
@@ -5308,6 +5323,45 @@ static void s5m2_isp_trigger_reset(void *opaque)
     }
 }
 
+static void s5m2_ltm_irq(S5M2Ltm *ltm, unsigned pipe)
+{
+    const uint32_t *r = ltm->regs[pipe];
+    bool pending = r[S5M2_LTM_INT_FLAG / 4] & r[S5M2_LTM_INT_ENABLE / 4];
+
+    s5m2_rtos_peripheral_irq(ltm->machine, 173 + pipe - S5M2_GIC_INTERNAL,
+                           pending);
+}
+
+/* The observed still layout takes the paired SRO output as its input.
+ * A host frame supplies the bytes at the end of LTM processing. */
+static void s5m2_ltm_complete(S5M2MachineState *s, unsigned pipe)
+{
+    S5M2Ltm *ltm = &s->ltm;
+    S5M2SroRegisters *sro = &s->sro_registers[pipe];
+    uint32_t *r = ltm->regs[pipe];
+    uint64_t source = sro->direct_read_address[0];
+    size_t size = 2 * S5M2_LTM_STILL_PLANE;
+
+    if (!ltm->frame || ltm->written[pipe] ||
+        (r[S5M2_LTM_MAIN_TRIGGER / 4] & 3) != 1 ||
+        !source || sro->direct_read_address[1] != source + SEN_RAW_BUS_PITCH / 2 ||
+        s5m2_sen_u64(&r[0x860 / 4]) != source ||
+        s5m2_sen_u64(&r[0x868 / 4]) != source ||
+        s5m2_sen_u64(&r[0x870 / 4]) != S5M2_LTM_STILL_BASE ||
+        s5m2_sen_u64(&r[0x878 / 4]) != S5M2_LTM_STILL_BASE + S5M2_LTM_STILL_PLANE ||
+        r[0x888 / 4] != S5M2_LTM_STILL_ROWS ||
+        r[0x8c0 / 4] != S5M2_LTM_STILL_PITCH ||
+        r[0x8c8 / 4] != S5M2_LTM_STILL_PITCH) {
+        return;
+    }
+
+    memcpy(memory_region_get_ram_ptr(&ltm->still_ram), ltm->frame, size);
+    memory_region_set_dirty(&ltm->still_ram, 0, size);
+    ltm->written[pipe] = true;
+    r[S5M2_LTM_INT_FLAG / 4] |= S5M2_LTM_FINFL;
+    s5m2_ltm_irq(ltm, pipe);
+}
+
 static uint64_t s5m2_ltm_read(void *opaque, hwaddr off, unsigned size)
 {
     S5M2Ltm *ltm = opaque;
@@ -5336,6 +5390,15 @@ static void s5m2_ltm_write(void *opaque, hwaddr off, uint64_t value, unsigned si
             uint32_t *slot = &ltm->regs[i][reg / 4];
 
             *slot = reg == S5M2_LTM_INT_FLAG ? *slot & ~(uint32_t)value : value;
+            if (reg == S5M2_LTM_MAIN_TRIGGER) {
+                if ((value & 3) == 1) {
+                    s5m2_ltm_complete(ltm->machine, i);
+                } else {
+                    ltm->written[i] = false;
+                }
+            } else if (reg == S5M2_LTM_INT_ENABLE || reg == S5M2_LTM_INT_FLAG) {
+                s5m2_ltm_irq(ltm, i);
+            }
         }
     }
 }
@@ -5353,11 +5416,37 @@ static void s5m2_ltm_reset(void *opaque)
     S5M2Ltm *ltm = opaque;
 
     memset(ltm->regs, 0, sizeof(ltm->regs));
+    memset(ltm->written, 0, sizeof(ltm->written));
     for (unsigned i = 0; i < S5M2_ISP_PIPES; i++) {
         ltm->regs[i][S5M2_LTM_AKICK_TRIGGER / 4] = 2;
         ltm->regs[i][S5M2_LTM_MAP_TRIGGER / 4] = 2;
         ltm->regs[i][S5M2_LTM_MAIN_TRIGGER / 4] = 2;
+        s5m2_ltm_irq(ltm, i);
     }
+}
+
+static void s5m2_ltm_load_frame(S5M2MachineState *s, MemoryRegion *sysmem)
+{
+    const char *path = getenv("S5M2_LTM_YC_FRAME");
+    size_t expected_size = 2 * S5M2_LTM_STILL_PLANE;
+    g_autofree char *pixels = NULL;
+    gsize size;
+    struct stat st;
+
+    if (!path) {
+        return;
+    }
+    if (stat(path, &st) < 0 || !S_ISREG(st.st_mode) ||
+        st.st_size != expected_size ||
+        !g_file_get_contents(path, &pixels, &size, NULL) || size != expected_size) {
+        error_report("s5m2: S5M2_LTM_YC_FRAME must be a regular file of %zu bytes: %s",
+                     expected_size, path);
+        exit(EXIT_FAILURE);
+    }
+    s->ltm.frame = (uint8_t *)g_steal_pointer(&pixels);
+    memory_region_init_ram_nomigrate(&s->ltm.still_ram, OBJECT(s),
+                                     "s5m2.ltm-still", size, &error_fatal);
+    memory_region_add_subregion(sysmem, S5M2_LTM_STILL_BASE, &s->ltm.still_ram);
 }
 
 static void s5m2_tdnr_irq(S5M2Tdnr *tdnr, unsigned pipe)
@@ -5845,9 +5934,11 @@ static void s5m2_create_isp_pipeline(S5M2MachineState *s, MemoryRegion *sysmem)
     memory_region_add_subregion(sysmem, 0x162c0000, &s->tdnr.mmio);
     s5m2_tdnr_load_frames(s, sysmem);
     qemu_register_reset(s5m2_tdnr_reset, &s->tdnr);
+    s->ltm.machine = s;
     memory_region_init_io(&s->ltm.mmio, OBJECT(s), &s5m2_ltm_ops, &s->ltm,
                           "s5m2.ltm", (S5M2_ISP_PIPES + 1) * S5M2_LTM_STRIDE);
     memory_region_add_subregion(sysmem, 0x16240000, &s->ltm.mmio);
+    s5m2_ltm_load_frame(s, sysmem);
     qemu_register_reset(s5m2_ltm_reset, &s->ltm);
     s5m2_create_isp_triggers(s, &s->b2r, sysmem, "s5m2.b2r",
                              0x16220000, 0x1000, true,
@@ -7465,6 +7556,10 @@ static void s5m2_machine_finalize(Object *obj)
     }
     if (memory_region_is_mapped(&s->sensor_rx.rx_mmio)) {
         qemu_unregister_reset(s5m2_sensor_rx_reset, &s->sensor_rx);
+    }
+    if (memory_region_is_mapped(&s->ltm.mmio)) {
+        qemu_unregister_reset(s5m2_ltm_reset, &s->ltm);
+        g_free(s->ltm.frame);
     }
     if (memory_region_is_mapped(&s->sensor_p2m.mmio)) {
         qemu_unregister_reset(s5m2_sensor_write_reset, &s->sensor_write);
