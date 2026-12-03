@@ -129,7 +129,7 @@ static void s5m2_sen_raw_init(S5M2MachineState *s, MemoryRegion *sysmem)
                                 SEN_RAW_INTID - S5M2_GIC_INTERNAL);
     for (unsigned ch = 0; ch < ARRAY_SIZE(s5m2_raw_strips); ch++) {
         memory_region_init_io(&pw->region_mmio[ch], OBJECT(s),
-                              &s5m2_addrconv_descriptor_ops,
+                              &s5m2_config_words_ops,
                               pw->region[ch], "s5m2.sen-raw-region", sizeof(pw->region[ch]));
         memory_region_add_subregion(sysmem, 0x16641200 + ch * S5M2_BR_STRIDE,
                                     &pw->region_mmio[ch]);

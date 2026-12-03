@@ -66,6 +66,17 @@ def check(q, qmp):
     q('writel 0x17298094 0')
     expect(tuple(q(f'readl {reg:#x}') for reg in zoom_ports), (1, 0, 1), zoom_ports[0])
 
+    # V3.7 configures an STU destination split across the transfer and
+    # high-address registers, then programs the LDCHA grid parameters.
+    stu_words = {
+        0x17160098: 0x47000, 0x17160310: 0x1ed80, 0x17160314: 0xd204f00,
+        0x17160804: 0x10091f33, 0x17160814: 0xe0, 0x17160930: 0x91f,
+    }
+    for reg, value in stu_words.items():
+        q(f'writel {reg:#x} {value:#x}')
+    for reg, value in stu_words.items():
+        expect(q(f'readl {reg:#x}'), value, reg)
+
     qmp('system_reset')
     deadline = time.monotonic() + 5
     while states(0x162C0004) != (2, 2) and time.monotonic() < deadline:
@@ -73,6 +84,8 @@ def check(q, qmp):
     for reg, _, _, idle in triggers:
         expect(states(reg), (idle, idle), reg)
     for reg in zoom_ports:
+        expect(q(f'readl {reg:#x}'), 0, reg)
+    for reg in stu_words:
         expect(q(f'readl {reg:#x}'), 0, reg)
 
     for offset in (0x0c, 0x40, 0x44, 0x48, 0x160, 0x164, 0x168, 0x16c, 0x180, 0x184):
@@ -884,7 +897,7 @@ def main():
             check_sensor_receiver(q, qmp)
             check_sensor_flags(q, qmp)
         check_sro_pwch(args.qemu.resolve(), Path(tmp))
-    print('PASS: F_B2R/TDNR, SRO/LTM/R2Y/CNR DMA, SEN.P2M, frame configuration, '
+    print('PASS: F_B2R/TDNR, SRO/LTM/R2Y/CNR DMA, STU configuration, SEN.P2M, frame configuration, '
           'zoom ports, reset, IEFW SRAM, buffer readers, sensor PHY, SLVS-EC and sensor W1C.')
 
 

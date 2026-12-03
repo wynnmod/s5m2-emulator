@@ -1817,6 +1817,11 @@ typedef struct S5M2Cnr {
     uint32_t regs[0x9000 / 4];
 } S5M2Cnr;
 
+typedef struct S5M2Stu {
+    MemoryRegion mmio;
+    uint32_t regs[0x1000 / 4];
+} S5M2Stu;
+
 #define S5M2_LTM_STRIDE 0x2000
 #define S5M2_LTM_AKICK_TRIGGER 0x008
 #define S5M2_LTM_MAP_TRIGGER 0x408
@@ -2305,6 +2310,7 @@ typedef struct S5M2MachineState {
     uint8_t *sro_output[ARRAY_SIZE(s5m2_sro_windows)];
     S5M2R2y r2y[S5M2_ISP_PIPES];
     S5M2Cnr cnr;
+    S5M2Stu stu;
     S5M2IspTriggers sen_filters;
     S5M2BufferReader buffer_reader0;
     S5M2BufferReader buffer_reader1;
@@ -4272,22 +4278,24 @@ static int64_t s5m2_sensor_period_ns(const S5M2SensorBank *bank,
     return columns ? s5m2_scan_time_ns(lines * columns) : S5M2_SG_PERIOD_NS;
 }
 
-static uint64_t s5m2_addrconv_descriptor_read(void *opaque, hwaddr off, unsigned size)
+static uint64_t s5m2_config_words_read(void *opaque, hwaddr off, unsigned size)
 {
-    uint32_t *regs = opaque;
+    const uint32_t *regs = opaque;
+
     return regs[off / 4];
 }
 
-static void s5m2_addrconv_descriptor_write(void *opaque, hwaddr off, uint64_t val,
-                                  unsigned size)
+static void s5m2_config_words_write(void *opaque, hwaddr off, uint64_t val,
+                                    unsigned size)
 {
     uint32_t *regs = opaque;
+
     regs[off / 4] = val;
 }
 
-static const MemoryRegionOps s5m2_addrconv_descriptor_ops = {
-    .read = s5m2_addrconv_descriptor_read,
-    .write = s5m2_addrconv_descriptor_write,
+static const MemoryRegionOps s5m2_config_words_ops = {
+    .read = s5m2_config_words_read,
+    .write = s5m2_config_words_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 4, .max_access_size = 8 },
     .impl = { .min_access_size = 4, .max_access_size = 4 },
@@ -6306,13 +6314,20 @@ static void s5m2_create_sro_buffer_descriptors(S5M2MachineState *s,
 
     for (unsigned i = 0; i < ARRAY_SIZE(descriptors->regs); i++) {
         memory_region_init_io(&descriptors->mmio[i], OBJECT(s),
-                              &s5m2_addrconv_descriptor_ops, descriptors->regs[i],
+                              &s5m2_config_words_ops, descriptors->regs[i],
                               "s5m2.addrconv-br2-descriptor",
                               sizeof(descriptors->regs[i]));
         memory_region_add_subregion(sysmem, base + S5M2_BR_DESCRIPTOR_OFFSET +
                                     i * S5M2_BR_STRIDE, &descriptors->mmio[i]);
     }
     qemu_register_reset(s5m2_sro_buffer_descriptors_reset, descriptors);
+}
+
+static void s5m2_stu_reset(void *opaque)
+{
+    S5M2Stu *stu = opaque;
+
+    memset(stu->regs, 0, sizeof(stu->regs));
 }
 
 static void s5m2_create_rsz(S5M2MachineState *s, MemoryRegion *sysmem)
@@ -6441,6 +6456,12 @@ static void s5m2_create_isp_pipeline(S5M2MachineState *s, MemoryRegion *sysmem)
                           "s5m2.cnr-offline", sizeof(s->cnr.regs));
     memory_region_add_subregion(sysmem, 0x16401000, &s->cnr.mmio);
     qemu_register_reset(s5m2_cnr_reset, &s->cnr);
+
+    /* Preserve the STU transfer and LDCHA grid configuration. */
+    memory_region_init_io(&s->stu.mmio, OBJECT(s), &s5m2_config_words_ops,
+                          s->stu.regs, "s5m2.stu", sizeof(s->stu.regs));
+    memory_region_add_subregion(sysmem, 0x17160000, &s->stu.mmio);
+    qemu_register_reset(s5m2_stu_reset, &s->stu);
 }
 
 static void s5m2_create_sensor_banks(S5M2MachineState *s, MemoryRegion *sysmem)
@@ -8070,6 +8091,7 @@ static void s5m2_machine_finalize(Object *obj)
             qemu_unregister_reset(s5m2_r2y_reset, &s->r2y[pipe]);
         }
         qemu_unregister_reset(s5m2_cnr_reset, &s->cnr);
+        qemu_unregister_reset(s5m2_stu_reset, &s->stu);
     }
     s5m2_image_spi_destroy(&s->image_spi);
     if (s->statistics.ram) {
