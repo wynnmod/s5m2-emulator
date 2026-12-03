@@ -1851,6 +1851,7 @@ typedef struct S5M2Ipu {
     struct S5M2MachineState *machine;
     S5M2IpuRegisters wrapper;
     S5M2IpuRegisters core[4];
+    uint32_t busy;
     bool identity;
 } S5M2Ipu;
 
@@ -6463,11 +6464,15 @@ enum {
     IPU_INT_ENABLE = 0,
     IPU_INT_CLEAR = 4,
     IPU_INT_STATUS = 8,
+    IPU_DCE_IDLE = 0x1c,
     IPU_INTID = 149,
     DCE_WORK_BANK = 0x200,
     DCE_RUN = 0x208,
+    DCE_GRID_RUN = 0x20c,
     DCE_DDR_BASE = 0x20008,
+    DCE_FIRST_IDLE = 7,
     DCE_FIRST_DONE = 9,
+    DCE_IDLE_MASK = 0xff << DCE_FIRST_IDLE,
 };
 
 static void s5m2_ipu_irq(S5M2Ipu *ipu)
@@ -6493,7 +6498,7 @@ static unsigned s5m2_dce_sample(const uint8_t *line, unsigned col)
     return ldl_le_p(line + (col / 3) * 4) >> ((col % 3) * 10) & 0x3ff;
 }
 
-static void s5m2_dce_process(S5M2IpuRegisters *bank)
+static bool s5m2_dce_process(S5M2IpuRegisters *bank)
 {
     S5M2Ipu *ipu = bank->ipu;
     MemoryRegion *ddr = MACHINE(ipu->machine)->ram;
@@ -6521,14 +6526,14 @@ static void s5m2_dce_process(S5M2IpuRegisters *bank)
         (in_width & 1) || out_width != in_width + 4 ||
         (r[0x38 / 4] >> 16) != rows ||
         in_bytes > in_pitch || out_bytes > out_pitch) {
-        return;
+        return false;
     }
     input_span = (uint64_t)(rows - 1) * in_pitch + in_bytes;
     output_span = (uint64_t)(rows - 1) * out_pitch + out_bytes;
     if (input_span > capacity || output_span > capacity ||
         source > capacity - input_span || dest > capacity - output_span ||
         (source < dest + output_span && dest < source + input_span)) {
-        return;
+        return false;
     }
 
     ram = memory_region_get_ram_ptr(ddr);
@@ -6554,9 +6559,7 @@ static void s5m2_dce_process(S5M2IpuRegisters *bank)
         }
     }
     memory_region_set_dirty(ddr, dest, output_span);
-    ipu->wrapper.regs[IPU_INT_STATUS / 4] |=
-        BIT(DCE_FIRST_DONE + 2 * (bank - ipu->core));
-    s5m2_ipu_irq(ipu);
+    return true;
 }
 
 static void s5m2_ipu_reset(void *opaque)
@@ -6566,8 +6569,11 @@ static void s5m2_ipu_reset(void *opaque)
 
     memset(bank->regs, 0, bank->size);
     if (bank != &ipu->wrapper) {
+        unsigned core = bank - ipu->core;
+
+        ipu->busy &= ~(3u << (DCE_FIRST_IDLE + 2 * core));
         ipu->wrapper.regs[IPU_INT_STATUS / 4] &=
-            ~(3u << (DCE_FIRST_DONE + 2 * (bank - ipu->core)));
+            ~(3u << (DCE_FIRST_DONE + 2 * core));
     }
     s5m2_ipu_irq(ipu);
 }
@@ -6575,7 +6581,11 @@ static void s5m2_ipu_reset(void *opaque)
 static uint64_t s5m2_ipu_read(void *opaque, hwaddr offset, unsigned size)
 {
     S5M2IpuRegisters *bank = opaque;
+    S5M2Ipu *ipu = bank->ipu;
 
+    if (bank == &ipu->wrapper && offset == IPU_DCE_IDLE) {
+        return DCE_IDLE_MASK & ~ipu->busy;
+    }
     return offset == bank->version_offset ? bank->version : bank->regs[offset / 4];
 }
 
@@ -6596,15 +6606,27 @@ static void s5m2_ipu_write(void *opaque, hwaddr offset, uint64_t value,
     } else if (wrapper && offset == IPU_INT_ENABLE) {
         bank->regs[IPU_INT_ENABLE / 4] = value;
         s5m2_ipu_irq(ipu);
-    } else if (!wrapper && offset == DCE_RUN) {
-        bool start = value == 1 && bank->regs[DCE_RUN / 4] == 0;
+    } else if (!wrapper && (offset == DCE_RUN || offset == DCE_GRID_RUN)) {
+        unsigned core = bank - ipu->core;
+        unsigned task = offset == DCE_GRID_RUN;
+        uint32_t busy = BIT(DCE_FIRST_IDLE + 2 * core + task);
+        bool start = (value & 1) && !(bank->regs[offset / 4] & 1);
 
-        bank->regs[DCE_RUN / 4] = value;
+        bank->regs[offset / 4] = value;
+        if (!(value & 1)) {
+            ipu->busy &= ~busy;
+        }
         if (start) {
-            s5m2_dce_process(bank);
+            ipu->busy |= busy;
+            if (!task && s5m2_dce_process(bank)) {
+                ipu->busy &= ~busy;
+                ipu->wrapper.regs[IPU_INT_STATUS / 4] |=
+                    BIT(DCE_FIRST_DONE + 2 * core);
+                s5m2_ipu_irq(ipu);
+            }
         }
     } else if (offset != bank->version_offset &&
-               !(wrapper && offset == IPU_INT_STATUS)) {
+               !(wrapper && (offset == IPU_INT_STATUS || offset == IPU_DCE_IDLE))) {
         bank->regs[offset / 4] = value;
     }
 }

@@ -169,6 +169,7 @@ def check_ipu_versions(q):
 def check_dce(q):
     wrapper = 0x1e800000
     pending, irq = 0xd000210, 1 << (149 % 32)
+    idle = 0x7f80
     source, target = 0x404020000, 0x404030000
     source_pitch, target_pitch = 0x20, 0x30
     rows = [[5, 116, 230, 332, 402, 505, 610, 725],
@@ -194,6 +195,11 @@ def check_dce(q):
     for row, samples in enumerate(rows):
         data = (pack(samples) + b'\x5a' * source_pitch)[:source_pitch]
         q(f'write {source + source_pitch * row:#x} {len(data)} 0x{data.hex()}')
+    assert q(f'readl {wrapper + 0x1c:#x}') == idle
+    q('writel 0x1e9c020c 1')
+    assert q(f'readl {wrapper + 0x1c:#x}') == idle & ~(1 << 12)
+    q('writel 0x1e9e0004 1')
+    assert q(f'readl {wrapper + 0x1c:#x}') == idle
     for core, mode, done in ((0x1e940000, 0x50080003, 1 << 9),
                              (0x1e980000, 0x50080033, 1 << 11)):
         chroma = mode == 0x50080033
@@ -203,8 +209,12 @@ def check_dce(q):
         for invalid in (0x84020000, 0, 0x23800000):
             program(core, mode, invalid)
             assert q(f'readl {wrapper + 8:#x}') == 0
+            assert q(f'readl {wrapper + 0x1c:#x}') == idle & ~(done >> 2)
+            q(f'writel {core + 0x208:#x} 0')
+            assert q(f'readl {wrapper + 0x1c:#x}') == idle
         program(core, mode, 0x04030000)
         assert q(f'readl {wrapper + 8:#x}') == done
+        assert q(f'readl {wrapper + 0x1c:#x}') == idle
         assert q(f'readl {pending:#x}') & irq == 0
         q(f'writel {wrapper + 8:#x} 0')
         assert q(f'readl {wrapper + 8:#x}') == done
