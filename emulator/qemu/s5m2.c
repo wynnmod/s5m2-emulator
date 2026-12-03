@@ -1764,6 +1764,7 @@ typedef struct S5M2SroRegisters {
     uint64_t direct_read_address[S5M2_SRO_RAW_CHANNELS];
     uint64_t output_addresses[ARRAY_SIZE(s5m2_sro_windows)][S5M2_SRO_RAW_CHANNELS];
     bool written;
+    bool direct_scan_done;
 } S5M2SroRegisters;
 
 #define SRO_AKICK_REG(sro, offset) ((sro)->akick[((offset) - S5M2_SRO_AKICK_BASE) / 4])
@@ -5002,6 +5003,35 @@ static void s5m2_sro_top_irq(S5M2MachineState *s, unsigned pipe)
     s5m2_rtos_peripheral_irq(s, intids[pipe] - S5M2_GIC_INTERNAL, !!pending);
 }
 
+static void s5m2_sro_end_scan(S5M2MachineState *s, unsigned pipe, bool frame_end)
+{
+    S5M2SroRegisters *sro = &s->sro_registers[pipe];
+
+    SRO_AKICK_REG(sro, S5M2_SRO_AKICK_INT_FLAG) |=
+        S5M2_SRO_AKICK_START | S5M2_SRO_AKICK_END;
+    s5m2_sro_irq(s, pipe);
+    if (frame_end) {
+        sro->top[S5M2_SRO_TOP_INT_FLAG / 4] |= S5M2_SRO_TOP_VDF0;
+        s5m2_sro_top_irq(s, pipe);
+    }
+}
+
+/* On the output-side scan, SRO feeds LTM from PRCH with no PWCH write. */
+static void s5m2_sro_finish_direct(S5M2MachineState *s, unsigned pipe)
+{
+    S5M2SroRegisters *sro = &s->sro_registers[pipe];
+    uint64_t first = sro->direct_read_address[0];
+
+    if (sro->direct_scan_done ||
+        (SRO_AKICK_REG(sro, S5M2_SRO_AKICK_TRIGGER) & 3) != 1 ||
+        SRO_AKICK_REG(sro, S5M2_SRO_AKICK_LINES) != S5M2_SRO_OUTPUT_LINES ||
+        !first || sro->direct_read_address[1] != first + SEN_RAW_BUS_PITCH / 2) {
+        return;
+    }
+    sro->direct_scan_done = true;
+    s5m2_sro_end_scan(s, pipe, true);
+}
+
 /* PRCH can also read the rows written by a preceding pass directly from DDR. */
 static bool s5m2_sro_read_output(S5M2SroRegisters *sro, unsigned channel,
                                  const uint8_t *ddr, uint64_t address,
@@ -5060,6 +5090,7 @@ static void s5m2_sro_read_raw(S5M2MachineState *s, unsigned pipe, unsigned chann
         sro->prch[channel][S5M2_SRO_PRCH_INT_FLAG / 4] |= S5M2_SRO_PRCH_DONE;
         s5m2_sro_irq(s, pipe);
         s5m2_ltm_complete(s, pipe);
+        s5m2_sro_finish_direct(s, pipe);
         return;
     }
     for (unsigned slot = 0; slot < S5M2_BR_BUFFERS; slot++) {
@@ -5210,13 +5241,9 @@ static void s5m2_sro_write_raw(S5M2IspTriggers *block, unsigned pipe)
         sro->pwch[channel][S5M2_SRO_PWCH_INT_FLAG / 4] |= S5M2_SRO_PWCH_DONE;
     }
     if (akick_running) {
-        SRO_AKICK_REG(sro, S5M2_SRO_AKICK_INT_FLAG) |=
-            S5M2_SRO_AKICK_START | S5M2_SRO_AKICK_END;
-    }
-    s5m2_sro_irq(s, pipe);
-    if (akick_running && akick_lines) {
-        sro->top[S5M2_SRO_TOP_INT_FLAG / 4] |= S5M2_SRO_TOP_VDF0;
-        s5m2_sro_top_irq(s, pipe);
+        s5m2_sro_end_scan(s, pipe, akick_lines != 0);
+    } else {
+        s5m2_sro_irq(s, pipe);
     }
 }
 
@@ -5275,8 +5302,13 @@ static void s5m2_isp_trigger_write(void *opaque, hwaddr off, uint64_t value,
                         reg == S5M2_SRO_AKICK_INT_FLAG) {
                         s5m2_sro_irq(block->sro_machine, j);
                     }
-                    if (reg == S5M2_SRO_AKICK_TRIGGER && (value & 3) == 1) {
-                        s5m2_sro_write_raw(block, j);
+                    if (reg == S5M2_SRO_AKICK_TRIGGER) {
+                        if ((value & 3) == 1) {
+                            s5m2_sro_write_raw(block, j);
+                            s5m2_sro_finish_direct(block->sro_machine, j);
+                        } else {
+                            sro->direct_scan_done = false;
+                        }
                     }
                     if (reg == S5M2_SRO_TOP_INT_ENABLE || reg == S5M2_SRO_TOP_INT_FLAG) {
                         s5m2_sro_top_irq(block->sro_machine, j);

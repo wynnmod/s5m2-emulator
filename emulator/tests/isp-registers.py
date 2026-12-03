@@ -504,6 +504,15 @@ def check_sro_pwch(executable, directory):
 
         for reader in prch:
             q(f'writel {reader:#x} 2')
+        for writer in pwch:
+            q(f'writel {writer + 0x20:#x} 1')
+        q(f'writel {akick:#x} 2')
+        q(f'writel {akick_flags:#x} 0xffffffff')
+        q(f'writel {vdf_flags:#x} 1')
+        q(f'writel {vdf_enable:#x} 1')
+        q(f'writel {akick_enable:#x} 0x21')
+        q(f'writel 0x1610fc04 {lines}')
+        q(f'writel {akick:#x} 1')
         for offset, address in ((0x860, dest), (0x868, dest),
                                 (0x870, ltm_output), (0x878, ltm_output + ltm_plane)):
             q(f'writeq {ltm + offset:#x} {address:#x}')
@@ -526,7 +535,25 @@ def check_sro_pwch(executable, directory):
             if channel == 0:
                 assert q(f'readl {ltm + 0x81c:#x}') == 0
                 assert q(f'readb {ltm_output:#x}') == 0
+                assert q(f'readl {vdf_flags:#x}') == 0
+                assert q(f'readl {akick_flags:#x}') == 0
 
+        assert q(f'readl {vdf_flags:#x}') == 1
+        assert q(f'readl {akick_flags:#x}') == 0x21
+        assert q('readl 0xd000214') & (irq | vdf_irq) == (irq | vdf_irq)
+        q(f'writel {vdf_flags:#x} 1')
+        q(f'writel {akick_flags:#x} 0x21')
+        assert not q('readl 0xd000214') & (irq | vdf_irq)
+        q(f'writel {akick:#x} 1')
+        assert q(f'readl {vdf_flags:#x}') == 0
+        q(f'writel {akick:#x} 2')
+        q(f'writel 0x1610fc04 {lines - 1}')
+        q(f'writel {akick:#x} 1')
+        assert q(f'readl {vdf_flags:#x}') == 0
+        q(f'writel {akick:#x} 2')
+        q(f'writel 0x1610fc04 {lines}')
+        q(f'writel {akick:#x} 1')
+        assert q(f'readl {vdf_flags:#x}') == 1
         assert q(f'readl {ltm + 0x81c:#x}') == 1
         assert q(f'readl {ltm - 0x2000 + 0x81c:#x}') == 0
         assert not q('readl 0xd000214') & ltm_irq
