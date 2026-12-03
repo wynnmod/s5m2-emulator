@@ -365,10 +365,12 @@ def check_sro_pwch(executable, directory):
             frame.write(right)
     with yc.open('wb') as frame:
         for plane, markers in enumerate((b'Yy', b'Cc')):
-            frame.seek(plane * ltm_plane)
-            frame.write(markers[:1])
-            frame.seek((plane + 1) * ltm_plane - 1)
-            frame.write(markers[1:])
+            for row in (0, 4007):
+                for offset, marker in ((0, markers[:1]), (0x17ff, markers[1:]),
+                                       (0x1800, b'T'), (0x2eef, b't'), (0x2ef0, b'P')):
+                    frame.seek(plane * ltm_plane + row * 0x3200 + offset)
+                    frame.write(marker)
+        frame.truncate(2 * ltm_plane)
     env = {'S5M2_SEN_RAW_FRAME': str(source_file), 'S5M2_SRO_RAW_OUTPUT': str(pixels),
            'S5M2_SRO_RAW_OUTPUT_WINDOW2': str(window2), 'S5M2_LTM_YC_FRAME': str(yc)}
     with machine(executable, directory, env) as (q, qmp):
@@ -516,14 +518,15 @@ def check_sro_pwch(executable, directory):
         for offset, address in ((0x860, dest), (0x868, dest),
                                 (0x870, ltm_output), (0x878, ltm_output + ltm_plane)):
             q(f'writeq {ltm + offset:#x} {address:#x}')
-        for offset, value in ((0x888, 4008), (0x8c0, 0x3200), (0x8c8, 0x3200), (0x808, 1)):
+        for offset, value in ((0x880, 0xc00), (0x888, 4008),
+                              (0x8c0, 0x3200), (0x8c8, 0x3200), (0x808, 1)):
             q(f'writel {ltm + offset:#x} {value:#x}')
         assert q(f'readl {ltm + 0x81c:#x}') == 0
         for channel, reader in enumerate(prch):
             output_address = dest + channel * pitch // 2
             q(f'writel {reader:#x} 2')
             q(f'writel {reader + 0x14:#x} 1')
-            q(f'writeq {reader + 0x40:#x} {output_address + 0x100:#x}')
+            q(f'writeq {reader + 0x40:#x} {output_address + row_bytes:#x}')
             q(f'writel {reader + 0x84:#x} {lines}')
             q(f'writel {reader + 0x88:#x} 0x18dc')
             q(f'writel {reader:#x} 1')
@@ -565,11 +568,16 @@ def check_sro_pwch(executable, directory):
         assert not q('readl 0xd000214') & ltm_irq
         q(f'writel {ltm + 0x808:#x} 1')
         assert q(f'readl {ltm + 0x81c:#x}') == 0
-        qmp('pmemsave', val=ltm_output, size=2 * ltm_plane, filename=str(dump))
-        with yc.open('rb') as expected, dump.open('rb') as actual:
-            for chunk in iter(lambda: expected.read(1 << 20), b''):
-                assert actual.read(len(chunk)) == chunk
-            assert actual.read(1) == b''
+        def check_ltm_rows(active):
+            qmp('pmemsave', val=ltm_output, size=2 * ltm_plane, filename=str(dump))
+            padding = bytes(0x3200 - active)
+            with yc.open('rb') as fixture, dump.open('rb') as actual:
+                for _ in range(2 * 4008):
+                    row = fixture.read(0x3200)
+                    assert actual.read(0x3200) == row[:active] + padding
+                assert actual.read(1) == b''
+
+        check_ltm_rows(0x1800)
 
         q(f'writel {ltm + 0x808:#x} 2')
         q(f'writeq {ltm + 0x878:#x} {ltm_output + ltm_plane + 4:#x}')
@@ -579,6 +587,23 @@ def check_sro_pwch(executable, directory):
         q(f'writeq {ltm + 0x878:#x} {ltm_output + ltm_plane:#x}')
         q(f'writel {ltm + 0x808:#x} 1')
         assert q('readl 0xd000214') & ltm_irq
+        q(f'writel {ltm + 0x81c:#x} 1')
+        for channel, reader in enumerate(prch):
+            q(f'writel {reader + 0x14:#x} 1')
+            q(f'writeq {reader + 0x40:#x} {dest + channel * pitch // 2 + 0x1724:#x}')
+            q(f'writel {reader + 0x88:#x} 0x17cc')
+        for offset, address in ((0x860, dest + 0x2fe), (0x868, dest + 0x2fe),
+                                (0x870, ltm_output + 0x1800),
+                                (0x878, ltm_output + ltm_plane + 0x1800)):
+            q(f'writeq {ltm + offset:#x} {address:#x}')
+        q(f'writel {ltm + 0x880:#x} 0xb78')
+        q(f'writel {ltm + 0x808:#x} 1')
+        for reader in prch:
+            assert not q('readl 0xd000214') & ltm_irq
+            q(f'writel {reader:#x} 1')
+            assert q(f'readl {reader + 0x14:#x}') == 1
+        assert q('readl 0xd000214') & ltm_irq
+        check_ltm_rows(0x2ef0)
         qmp('system_reset')
         deadline = time.monotonic() + 5
         while q(f'readl {ltm + 0x81c:#x}') and time.monotonic() < deadline:

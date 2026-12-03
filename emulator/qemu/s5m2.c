@@ -1791,12 +1791,19 @@ typedef struct S5M2IspTriggers {
 #define S5M2_LTM_STILL_ROWS 4008
 #define S5M2_LTM_STILL_PLANE (S5M2_LTM_STILL_PITCH * S5M2_LTM_STILL_ROWS)
 
+typedef struct S5M2LtmWindow {
+    uint64_t source;
+    unsigned x;
+    unsigned width;
+    bool finished;
+} S5M2LtmWindow;
+
 typedef struct S5M2Ltm {
     MemoryRegion mmio;
     MemoryRegion still_ram;
     struct S5M2MachineState *machine;
     uint8_t *frame;
-    bool written[S5M2_ISP_PIPES];
+    S5M2LtmWindow window[S5M2_ISP_PIPES];
     uint32_t regs[S5M2_ISP_PIPES][0x1000 / 4];
 } S5M2Ltm;
 
@@ -5016,23 +5023,52 @@ static void s5m2_sro_end_scan(S5M2MachineState *s, unsigned pipe, bool frame_end
     }
 }
 
+static bool s5m2_sro_direct_ready(const S5M2SroRegisters *sro, unsigned channel)
+{
+    const uint32_t *r = sro->prch[channel];
+    uint64_t address = sro->direct_read_address[channel];
+    uint32_t row_bytes = r[0x88 / 4];
+
+    return address && sro->raw[channel] && row_bytes && r[0x0c / 4] == 0x203 &&
+           s5m2_sen_u64(&r[0x40 / 4]) == address &&
+           r[0x80 / 4] == SEN_RAW_BUS_PITCH && r[0x84 / 4] == S5M2_SRO_OUTPUT_LINES &&
+           g_bytes_get_size(sro->raw[channel]) == (uint64_t)row_bytes * S5M2_SRO_OUTPUT_LINES;
+}
+
+static uint64_t s5m2_sro_direct_pair(const S5M2SroRegisters *sro)
+{
+    uint64_t first = sro->direct_read_address[0];
+
+    return s5m2_sro_direct_ready(sro, 0) && s5m2_sro_direct_ready(sro, 1) &&
+           sro->direct_read_address[1] == first + SEN_RAW_BUS_PITCH / 2 ? first : 0;
+}
+
 /* On the output-side scan, SRO feeds LTM from PRCH with no PWCH write. */
 static void s5m2_sro_finish_direct(S5M2MachineState *s, unsigned pipe)
 {
     S5M2SroRegisters *sro = &s->sro_registers[pipe];
-    uint64_t first = sro->direct_read_address[0];
 
     if (sro->direct_scan_done ||
         (SRO_AKICK_REG(sro, S5M2_SRO_AKICK_TRIGGER) & 3) != 1 ||
         SRO_AKICK_REG(sro, S5M2_SRO_AKICK_LINES) != S5M2_SRO_OUTPUT_LINES ||
-        !first || sro->direct_read_address[1] != first + SEN_RAW_BUS_PITCH / 2) {
+        !s5m2_sro_direct_pair(sro)) {
         return;
     }
     sro->direct_scan_done = true;
     s5m2_sro_end_scan(s, pipe, true);
 }
 
-/* PRCH can also read the rows written by a preceding pass directly from DDR. */
+static bool s5m2_sro_output_contains(const S5M2SroRegisters *sro, unsigned window,
+                                    unsigned channel, uint64_t address, uint32_t bytes)
+{
+    uint64_t start = sro->output_addresses[window][channel];
+    uint32_t width = s5m2_sro_windows[window].write_width * 4;
+
+    return start && address >= start && bytes <= width &&
+           address - start <= width - bytes;
+}
+
+/* PRCH can also read a window within the rows written by a preceding pass. */
 static bool s5m2_sro_read_output(S5M2SroRegisters *sro, unsigned channel,
                                  const uint8_t *ddr, uint64_t address,
                                  uint64_t capacity)
@@ -5048,8 +5084,7 @@ static bool s5m2_sro_read_output(S5M2SroRegisters *sro, unsigned channel,
         return false;
     }
     for (unsigned i = 0; i < ARRAY_SIZE(s5m2_sro_windows); i++) {
-        if (address == sro->output_addresses[i][channel] &&
-            row_bytes <= s5m2_sro_windows[i].write_width * 4) {
+        if (s5m2_sro_output_contains(sro, i, channel, address, row_bytes)) {
             const uint8_t *src = ddr + (address - S5M2_RAM_BASE);
             size_t length = (size_t)row_bytes * S5M2_SRO_OUTPUT_LINES;
             uint8_t *rows = g_malloc(length);
@@ -5082,8 +5117,14 @@ static void s5m2_sro_read_raw(S5M2MachineState *s, unsigned pipe, unsigned chann
     uint64_t capacity = memory_region_size(ram);
     const uint8_t *ddr = memory_region_get_ram_ptr(ram);
 
-    if (sro->raw[channel] || prch[0x0c / 4] != 0x203 ||
-        !address || !pitch || !lines) {
+    if (sro->raw[channel] &&
+        (!sro->direct_read_address[channel] || s5m2_sro_direct_ready(sro, channel))) {
+        return;
+    }
+    /* The driver can update a direct window and strobe START again. */
+    g_clear_pointer(&sro->raw[channel], g_bytes_unref);
+    sro->direct_read_address[channel] = 0;
+    if (prch[0x0c / 4] != 0x203 || !address || !pitch || !lines) {
         return;
     }
     if (s5m2_sro_read_output(sro, channel, ddr, address, capacity)) {
@@ -5370,28 +5411,70 @@ static void s5m2_ltm_complete(S5M2MachineState *s, unsigned pipe)
 {
     S5M2Ltm *ltm = &s->ltm;
     S5M2SroRegisters *sro = &s->sro_registers[pipe];
+    S5M2LtmWindow *request = &ltm->window[pipe];
     uint32_t *r = ltm->regs[pipe];
-    uint64_t source = sro->direct_read_address[0];
-    size_t size = 2 * S5M2_LTM_STILL_PLANE;
+    uint64_t reader = s5m2_sro_direct_pair(sro);
+    bool same_window = false;
+    size_t row_bytes;
+    uint8_t *ram;
 
-    if (!ltm->frame || ltm->written[pipe] ||
-        (r[S5M2_LTM_MAIN_TRIGGER / 4] & 3) != 1 ||
-        !source || sro->direct_read_address[1] != source + SEN_RAW_BUS_PITCH / 2 ||
-        s5m2_sen_u64(&r[0x860 / 4]) != source ||
-        s5m2_sen_u64(&r[0x868 / 4]) != source ||
-        s5m2_sen_u64(&r[0x870 / 4]) != S5M2_LTM_STILL_BASE ||
-        s5m2_sen_u64(&r[0x878 / 4]) != S5M2_LTM_STILL_BASE + S5M2_LTM_STILL_PLANE ||
-        r[0x888 / 4] != S5M2_LTM_STILL_ROWS ||
-        r[0x8c0 / 4] != S5M2_LTM_STILL_PITCH ||
-        r[0x8c8 / 4] != S5M2_LTM_STILL_PITCH) {
+    if (!request->width || request->finished || !reader) {
+        return;
+    }
+    for (unsigned window = 0; window < ARRAY_SIZE(s5m2_sro_windows); window++) {
+        if (s5m2_sro_output_contains(sro, window, 0, reader, 1) &&
+            s5m2_sro_output_contains(sro, window, 0, request->source, 1)) {
+            same_window = true;
+            break;
+        }
+    }
+    if (!same_window) {
         return;
     }
 
-    memcpy(memory_region_get_ram_ptr(&ltm->still_ram), ltm->frame, size);
-    memory_region_set_dirty(&ltm->still_ram, 0, size);
-    ltm->written[pipe] = true;
+    row_bytes = request->width * 2;
+    ram = memory_region_get_ram_ptr(&ltm->still_ram);
+    for (unsigned plane = 0; plane < 2; plane++) {
+        size_t offset = plane * S5M2_LTM_STILL_PLANE + request->x;
+        size_t span = (S5M2_LTM_STILL_ROWS - 1) * S5M2_LTM_STILL_PITCH + row_bytes;
+
+        for (unsigned row = 0; row < S5M2_LTM_STILL_ROWS; row++) {
+            size_t start = offset + row * S5M2_LTM_STILL_PITCH;
+
+            memcpy(ram + start, ltm->frame + start, row_bytes);
+        }
+        memory_region_set_dirty(&ltm->still_ram, offset, span);
+    }
+    request->finished = true;
     r[S5M2_LTM_INT_FLAG / 4] |= S5M2_LTM_FINFL;
     s5m2_ltm_irq(ltm, pipe);
+}
+
+static void s5m2_ltm_start(S5M2Ltm *ltm, unsigned pipe)
+{
+    const uint32_t *r = ltm->regs[pipe];
+    S5M2LtmWindow *request = &ltm->window[pipe];
+    uint64_t source = s5m2_sen_u64(&r[0x860 / 4]);
+    uint64_t output = s5m2_sen_u64(&r[0x870 / 4]);
+    uint64_t x = output - S5M2_LTM_STILL_BASE;
+    uint32_t width = r[0x880 / 4];
+
+    /* The second horizontal window uses START while the first is still
+     * marked running. Latch its geometry at the new trigger. */
+    if (!ltm->frame || !source || s5m2_sen_u64(&r[0x868 / 4]) != source ||
+        x >= S5M2_LTM_STILL_PITCH || (x & 1) || !width ||
+        width > (S5M2_LTM_STILL_PITCH - x) / 2 ||
+        s5m2_sen_u64(&r[0x878 / 4]) != output + S5M2_LTM_STILL_PLANE ||
+        r[0x888 / 4] != S5M2_LTM_STILL_ROWS ||
+        r[0x8c0 / 4] != S5M2_LTM_STILL_PITCH ||
+        r[0x8c8 / 4] != S5M2_LTM_STILL_PITCH) {
+        *request = (S5M2LtmWindow) { 0 };
+        return;
+    }
+    if (request->source != source || request->x != x || request->width != width) {
+        *request = (S5M2LtmWindow) { .source = source, .x = x, .width = width };
+    }
+    s5m2_ltm_complete(ltm->machine, pipe);
 }
 
 static uint64_t s5m2_ltm_read(void *opaque, hwaddr off, unsigned size)
@@ -5424,9 +5507,9 @@ static void s5m2_ltm_write(void *opaque, hwaddr off, uint64_t value, unsigned si
             *slot = reg == S5M2_LTM_INT_FLAG ? *slot & ~(uint32_t)value : value;
             if (reg == S5M2_LTM_MAIN_TRIGGER) {
                 if ((value & 3) == 1) {
-                    s5m2_ltm_complete(ltm->machine, i);
+                    s5m2_ltm_start(ltm, i);
                 } else {
-                    ltm->written[i] = false;
+                    ltm->window[i] = (S5M2LtmWindow) { 0 };
                 }
             } else if (reg == S5M2_LTM_INT_ENABLE || reg == S5M2_LTM_INT_FLAG) {
                 s5m2_ltm_irq(ltm, i);
@@ -5448,7 +5531,7 @@ static void s5m2_ltm_reset(void *opaque)
     S5M2Ltm *ltm = opaque;
 
     memset(ltm->regs, 0, sizeof(ltm->regs));
-    memset(ltm->written, 0, sizeof(ltm->written));
+    memset(ltm->window, 0, sizeof(ltm->window));
     for (unsigned i = 0; i < S5M2_ISP_PIPES; i++) {
         ltm->regs[i][S5M2_LTM_AKICK_TRIGGER / 4] = 2;
         ltm->regs[i][S5M2_LTM_MAP_TRIGGER / 4] = 2;
