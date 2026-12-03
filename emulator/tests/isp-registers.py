@@ -632,12 +632,100 @@ def check_sro_pwch(executable, directory):
             assert q(f'readl {reader + 0x14:#x}') == 1
         assert q('readl 0xd000214') & ltm_irq
         check_ltm_rows(0x2ef0)
+
+        r2y, y = 0x16380000, 0x411000000
+        out_pitch = 0x2200
+        c = y + out_pitch * 4008
+        r2y_irq = 1 << (178 % 32)
+
+        def program_r2y(x, width, chroma):
+            dest_x = x // 3 * 4
+            for offset, address in ((0x9120, ltm_output + x * 2),
+                                    (0x9128, ltm_output + ltm_plane + x * 2),
+                                    (0x9210, y + dest_x), (0x9218, chroma + dest_x)):
+                q(f'writeq {r2y + offset:#x} {address:#x}')
+            for offset, value in ((0x9104, 0x1303), (0x9140, 0x3200), (0x9144, 0x3200),
+                                  (0x9150, width + 6), (0x9154, 4008), (0x9204, 0x400078),
+                                  (0x9220, out_pitch), (0x9234, width << 16), (0x9238, 4008 << 16)):
+                q(f'writel {r2y + offset:#x} {value:#x}')
+            q(f'writel {r2y + 0x9200:#x} 1')
+            q(f'writel {r2y:#x} 0x100')
+            assert q(f'readl {r2y + 0x9044:#x}') == 0
+            q(f'writel {r2y + 0x9100:#x} 1')
+
+        guards = (y - 1, y + 8012, y + out_pitch - 1, c + out_pitch * 4008)
+        for address in (*guards, y):
+            q(f'writeb {address:#x} 0xe3')
+        program_r2y(0, 0xc00, y)
+        assert q(f'readb {y:#x}') == 0xe3
+        assert q(f'readl {r2y + 0x9044:#x}') == 0
+        q(f'writel {r2y + 0x9100:#x} 2')
+        program_r2y(0, 0xc00, c)
+        assert q(f'readl {r2y + 0x9044:#x}') == 0x20
+        assert q(f'readl {r2y + 0x9200:#x}') == 2
+        assert not q('readl 0xd000214') & r2y_irq
+        q(f'writel {r2y + 0x9040:#x} 0x20')
+        assert q('readl 0xd000214') & r2y_irq
+        q(f'writel {r2y + 0x9044:#x} 0x20')
+        assert not q('readl 0xd000214') & r2y_irq
+        program_r2y(0xc00, 0xb78, c)
+        assert q('readl 0xd000214') & r2y_irq
+        for base, first_sample in ((y, 22), (c, 16)):
+            for row in (0, 4007):
+                start = base + row * out_pitch
+                assert q(f'readl {start:#x}') == first_sample
+                assert q(f'readl {start + 0x1000:#x}') == 21
+                assert q(f'readl {start + 8008:#x}') == 0x3ff << 10
+        for address in guards:
+            assert q(f'readb {address:#x}') == 0xe3
+
+        cnr, filtered_y = 0x16401000, 0x418000000
+        filtered_c = filtered_y + out_pitch * 4008
+        cnr_irq = 1 << (172 % 32)
+
+        def program_cnr(bank, first, mode, dst_y, dst_c):
+            for offset, address in ((0xa0, y + first * out_pitch),
+                                    (0xb0, c + first * out_pitch),
+                                    (0xc8, dst_y), (0xd8, dst_c)):
+                q(f'writeq {bank + offset:#x} {address:#x}')
+            for offset, value in ((0x4, 1), (0x14, mode),
+                                  (0x80, 0x42), (0x84, 6016), (0x88, 64),
+                                  (0xa8, out_pitch), (0xc0, out_pitch),
+                                  (0xd0, out_pitch), (0xe8, out_pitch), (0x8, 1)):
+                q(f'writel {bank + offset:#x} {value:#x}')
+
+        q(f'writeb {filtered_y + 32 * out_pitch:#x} 0xef')
+        q(f'writeb {filtered_y + 8012:#x} 0xe4')
+        program_cnr(cnr, 0, 0x10, filtered_y, c)
+        assert q(f'readl {cnr + 0x10:#x}') == 0
+        program_cnr(cnr, 0, 0x10, filtered_y, filtered_c)
+        assert q(f'readl {cnr + 0x10:#x}') == 1
+        assert q(f'readl {cnr + 0x8:#x}') == 0
+        assert not q('readl 0xd000214') & cnr_irq
+        q(f'writel {cnr + 0xc:#x} 1')
+        assert q('readl 0xd000214') & cnr_irq
+        tail = cnr + 0x1000
+        offset = (4008 - 32) * out_pitch
+        q(f'writel {tail + 0xc:#x} 1')
+        program_cnr(tail, 4008 - 64, (4008 - 56) << 16 | 1,
+                    filtered_y + offset, filtered_c + offset)
+        q(f'writel {cnr + 0x10:#x} 1')
+        assert q('readl 0xd000214') & cnr_irq
+        q(f'writel {tail + 0x10:#x} 1')
+        assert not q('readl 0xd000214') & cnr_irq
+        for src, dst in ((y, filtered_y), (c, filtered_c)):
+            for row in (0, 4007):
+                for offset in (0, 0x1000, 8008):
+                    start = row * out_pitch + offset
+                    assert q(f'readl {dst + start:#x}') == q(f'readl {src + start:#x}')
+        assert q(f'readb {filtered_y + 8012:#x}') == 0xe4
+        assert q(f'readb {filtered_y + 32 * out_pitch:#x}') == 0xef
         qmp('system_reset')
         deadline = time.monotonic() + 5
         while q(f'readl {ltm + 0x81c:#x}') and time.monotonic() < deadline:
             time.sleep(.02)
         assert q(f'readl {ltm + 0x81c:#x}') == 0
-        assert not q('readl 0xd000214') & ltm_irq
+        assert not q('readl 0xd000214') & (ltm_irq | r2y_irq | cnr_irq)
 
 
 def check_buffer_readers(q, qmp):
@@ -796,7 +884,7 @@ def main():
             check_sensor_receiver(q, qmp)
             check_sensor_flags(q, qmp)
         check_sro_pwch(args.qemu.resolve(), Path(tmp))
-    print('PASS: F_B2R/TDNR, R2Y, SRO and LTM DMA, SEN.P2M, frame configuration, '
+    print('PASS: F_B2R/TDNR, SRO/LTM/R2Y/CNR DMA, SEN.P2M, frame configuration, '
           'zoom ports, reset, IEFW SRAM, buffer readers, sensor PHY, SLVS-EC and sensor W1C.')
 
 
