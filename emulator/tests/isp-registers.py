@@ -69,8 +69,9 @@ def check(q, qmp):
     # V3.7 configures an STU destination split across the transfer and
     # high-address registers, then programs the LDCHA grid parameters.
     stu_words = {
-        0x17160098: 0x47000, 0x17160310: 0x1ed80, 0x17160314: 0xd204f00,
-        0x17160804: 0x10091f33, 0x17160814: 0xe0, 0x17160930: 0x91f,
+        0x17160098: 0x47000, 0x17160310: 0x3f000, 0x17160314: 0xc5c6780,
+        0x17160804: 0x10030755, 0x17160810: 0x1800, 0x17160814: 0x3f0,
+        0x17160914: 0x17780, 0x17160918: 0xfa80, 0x17160930: 0x307,
     }
     for reg, value in stu_words.items():
         q(f'writel {reg:#x} {value:#x}')
