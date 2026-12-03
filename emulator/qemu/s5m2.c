@@ -1819,8 +1819,23 @@ typedef struct S5M2Cnr {
 
 typedef struct S5M2Stu {
     MemoryRegion mmio;
+    struct S5M2MachineState *machine;
+    const char *grid_dir;
     uint32_t regs[0x1000 / 4];
 } S5M2Stu;
+
+enum {
+    STU_DDR_HIGH = 0x098,
+    STU_TRANSFER = 0x300,
+    STU_LENGTH = 0x310,
+    STU_DDR_LOW = 0x314,
+    STU_RESET = 0x600,
+    LDCHA_RUN = 0x800,
+    LDCHA_FORMAT = 0x804,
+    LDCHA_WIDTH = 0x914,
+    LDCHA_HEIGHT = 0x918,
+    LDCHA_INTID = 0x17c,
+};
 
 #define S5M2_LTM_STRIDE 0x2000
 #define S5M2_LTM_AKICK_TRIGGER 0x008
@@ -6323,11 +6338,107 @@ static void s5m2_create_sro_buffer_descriptors(S5M2MachineState *s,
     qemu_register_reset(s5m2_sro_buffer_descriptors_reset, descriptors);
 }
 
+static void s5m2_ldcha_irq(S5M2Stu *stu, bool level)
+{
+    s5m2_rtos_peripheral_irq(stu->machine, LDCHA_INTID - S5M2_GIC_INTERNAL,
+                            level);
+}
+
+static void s5m2_ldcha_transfer(S5M2Stu *stu)
+{
+    uint32_t *r = stu->regs;
+    MemoryRegion *ram = MACHINE(stu->machine)->ram;
+    unsigned width = r[LDCHA_WIDTH / 4] >> 4;
+    unsigned height = r[LDCHA_HEIGHT / 4] >> 4;
+    uint32_t format = r[LDCHA_FORMAT / 4];
+    unsigned nx = extract32(format, 8, 6);
+    unsigned ny = extract32(format, 16, 6);
+    unsigned sx = extract32(format, 0, 3);
+    unsigned sy = extract32(format, 4, 3);
+    uint32_t length = r[STU_LENGTH / 4];
+    uint64_t dest = ((uint64_t)extract32(r[STU_DDR_HIGH / 4], 12, 8) << 28) |
+                    extract32(r[STU_DDR_LOW / 4], 0, 28);
+    uint64_t capacity = memory_region_size(ram);
+    uint64_t offset = dest - S5M2_RAM_BASE;
+    uint64_t columns, rows, words_per_tile, expected;
+    g_autofree char *name = NULL;
+    g_autofree char *path = NULL;
+    g_autofree char *grid = NULL;
+    gsize size;
+    struct stat st;
+
+    if (!stu->grid_dir || !(r[STU_TRANSFER / 4] & 1) ||
+        (format & 0xff000000) != BIT(28) || nx < 2 || ny < 2 ||
+        !width || width > 8192 || !height || height > 8192 ||
+        !length || length > 0xffffff || length > capacity ||
+        (dest & 63) || offset > capacity - length) {
+        return;
+    }
+
+    /* Match the packed-grid transfer size calculated by the V3.7 driver. */
+    columns = DIV_ROUND_UP(width, (nx - 1) << sx);
+    rows = DIV_ROUND_UP(height, (ny - 1) << sy);
+    words_per_tile = 2 + (2 * nx * ny) / 3;
+    if (((columns * rows * words_per_tile) & 7) == 1) {
+        if (columns > rows) {
+            columns++;
+        } else {
+            rows++;
+        }
+    }
+    expected = columns * rows * words_per_tile * sizeof(uint64_t);
+    if (length != expected) {
+        return;
+    }
+
+    name = g_strdup_printf("%ux%u-%08x.grid", width, height, format);
+    path = g_build_filename(stu->grid_dir, name, NULL);
+    if (stat(path, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size != length ||
+        !g_file_get_contents(path, &grid, &size, NULL) || size != length) {
+        return;
+    }
+
+    memcpy((uint8_t *)memory_region_get_ram_ptr(ram) + offset, grid, size);
+    memory_region_set_dirty(ram, offset, size);
+    r[STU_TRANSFER / 4] &= ~1u;
+    r[LDCHA_RUN / 4] &= ~1u;
+    s5m2_ldcha_irq(stu, true);
+}
+
+static uint64_t s5m2_stu_read(void *opaque, hwaddr off, unsigned size)
+{
+    S5M2Stu *stu = opaque;
+
+    return stu->regs[off / 4];
+}
+
+static void s5m2_stu_write(void *opaque, hwaddr off, uint64_t value, unsigned size)
+{
+    S5M2Stu *stu = opaque;
+
+    stu->regs[off / 4] = value;
+    if (off == LDCHA_RUN && (value & 1)) {
+        s5m2_ldcha_transfer(stu);
+    } else if ((off == STU_RESET && (value & BIT(10))) ||
+               (off == LDCHA_RUN && !(value & 1))) {
+        s5m2_ldcha_irq(stu, false);
+    }
+}
+
+static const MemoryRegionOps s5m2_stu_ops = {
+    .read = s5m2_stu_read,
+    .write = s5m2_stu_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
 static void s5m2_stu_reset(void *opaque)
 {
     S5M2Stu *stu = opaque;
 
     memset(stu->regs, 0, sizeof(stu->regs));
+    s5m2_ldcha_irq(stu, false);
 }
 
 static void s5m2_create_rsz(S5M2MachineState *s, MemoryRegion *sysmem)
@@ -6457,9 +6568,10 @@ static void s5m2_create_isp_pipeline(S5M2MachineState *s, MemoryRegion *sysmem)
     memory_region_add_subregion(sysmem, 0x16401000, &s->cnr.mmio);
     qemu_register_reset(s5m2_cnr_reset, &s->cnr);
 
-    /* Preserve the STU transfer and LDCHA grid configuration. */
-    memory_region_init_io(&s->stu.mmio, OBJECT(s), &s5m2_config_words_ops,
-                          s->stu.regs, "s5m2.stu", sizeof(s->stu.regs));
+    s->stu.machine = s;
+    s->stu.grid_dir = getenv("S5M2_LDCHA_GRIDS");
+    memory_region_init_io(&s->stu.mmio, OBJECT(s), &s5m2_stu_ops, &s->stu,
+                          "s5m2.stu", sizeof(s->stu.regs));
     memory_region_add_subregion(sysmem, 0x17160000, &s->stu.mmio);
     qemu_register_reset(s5m2_stu_reset, &s->stu);
 }

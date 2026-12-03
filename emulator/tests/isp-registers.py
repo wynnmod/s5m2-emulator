@@ -102,6 +102,51 @@ def check(q, qmp):
         expect(q(f'readl {reg:#x}'), value, reg)
 
 
+def check_ldcha(q, grid):
+    base, destination = 0x17160000, 0x404009000
+    irq, pending = 1 << (380 % 32), 0xd000200 + (380 // 32) * 4
+
+    def write(offset, value):
+        q(f'writel {base + offset:#x} {value:#x}')
+
+    def read(address, length):
+        return q(f'read {address:#x} {length}').to_bytes(length, 'big')
+
+    def start(width, height, mode, length, address=destination):
+        write(0x800, 0)
+        write(0x98, (address >> 28) << 12)
+        write(0x314, address & 0xfffffff)
+        write(0x310, length)
+        write(0x914, width << 4)
+        write(0x918, height << 4)
+        write(0x804, mode)
+        write(0x300, 1)
+        assert q(f'readl {pending:#x}') & irq == 0
+        write(0x800, 1)
+
+    q(f'writel {destination - 4:#x} 0xa1b2c3d4')
+    q(f'writel {destination + len(grid):#x} 0x56789abc')
+    for width, height, mode, length, address in (
+        (6008, 4008, 0x10030755, len(grid) - 8, destination),
+        (1284, 860, 0x10091f33, 0x1ed80, destination),  # Truncated fixture.
+        (6008, 4008, 0x10030755, len(grid), 0x423700000 - 64),
+    ):
+        start(width, height, mode, length, address)
+        assert q(f'readl {pending:#x}') & irq == 0
+        assert read(destination, 16) == bytes(16)
+
+    start(6008, 4008, 0x10030755, len(grid))
+    for offset in range(0, len(grid), 0x1000):
+        assert read(destination + offset, 0x1000) == grid[offset:offset + 0x1000]
+    assert q(f'readl {destination - 4:#x}') == 0xa1b2c3d4
+    assert q(f'readl {destination + len(grid):#x}') == 0x56789abc
+    assert q(f'readl {base + 0x300:#x}') & 1 == 0
+    assert q(f'readl {base + 0x800:#x}') & 1 == 0
+    assert q(f'readl {pending:#x}') & irq
+    write(0x600, 1 << 10)
+    assert q(f'readl {pending:#x}') & irq == 0
+
+
 def check_sensor_receiver(q, qmp):
     control = 0x16000408
     q(f'writeq {control:#x} 0x1000000010000000')
@@ -843,7 +888,11 @@ def main():
     parser.add_argument('--qemu', type=Path, default=DEFAULT_QEMU)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='s5m2-isp-', dir='/tmp') as tmp:
-        env = {'S5M2_ISP_EXPERIMENTAL': '1', 'S5M2_SENSOR_SYNC': '1'}
+        ldcha_grid = bytes(range(251)) * (0x3f000 // 251) + bytes(range(0x3f000 % 251))
+        (Path(tmp) / '6008x4008-10030755.grid').write_bytes(ldcha_grid)
+        (Path(tmp) / '1284x860-10091f33.grid').write_bytes(b'truncated')
+        env = {'S5M2_ISP_EXPERIMENTAL': '1', 'S5M2_SENSOR_SYNC': '1',
+               'S5M2_LDCHA_GRIDS': tmp}
         with machine(args.qemu.resolve(), Path(tmp)) as (q, qmp):
             # V3.7 reads both channels on each SRO pipe when leaving live view.
             def sro_pipes(offset):
@@ -894,11 +943,12 @@ def main():
 
         with machine(args.qemu.resolve(), Path(tmp), env) as (q, qmp):
             check(q, qmp)
+            check_ldcha(q, ldcha_grid)
             check_buffer_readers(q, qmp)
             check_sensor_receiver(q, qmp)
             check_sensor_flags(q, qmp)
         check_sro_pwch(args.qemu.resolve(), Path(tmp))
-    print('PASS: F_B2R/TDNR, SRO/LTM/R2Y/CNR DMA, STU configuration, SEN.P2M, frame configuration, '
+    print('PASS: F_B2R/TDNR, SRO/LTM/R2Y/CNR DMA, STU/LDCHA DMA, SEN.P2M, frame configuration, '
           'zoom ports, reset, IEFW SRAM, buffer readers, sensor PHY, SLVS-EC and sensor W1C.')
 
 
