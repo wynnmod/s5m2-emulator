@@ -166,6 +166,60 @@ def check_ipu_versions(q):
     assert [q(f'readl {core + 0x2000:#x}') for core in cores] == [1, 2, 0, 4]
 
 
+def check_dce(q):
+    wrapper = 0x1e800000
+    pending, irq = 0xd000210, 1 << (149 % 32)
+    source, target = 0x404020000, 0x404030000
+    source_pitch, target_pitch = 0x20, 0x30
+    rows = [[5, 116, 230, 332, 402, 505, 610, 725],
+            [821, 311, 125, 930, 510, 695, 410, 981]]
+
+    def pack(samples):
+        return b''.join(
+            sum(v << (10 * i) for i, v in enumerate(samples[pos:pos + 3])).to_bytes(4, 'little')
+            for pos in range(0, len(samples), 3)
+        )
+
+    def program(core, mode, dest):
+        registers = {
+            0: mode, 0x10: 0x84020000, 0x14: (2 << 16) | 8, 0x18: source_pitch,
+            0x34: dest, 0x38: (2 << 16) | 12, 0x3c: target_pitch,
+            0x20008: 5,
+        }
+        q(f'writel {core + 0x208:#x} 0')
+        for off, value in registers.items():
+            q(f'writel {core + off:#x} {value:#x}')
+        q(f'writel {core + 0x208:#x} 1')
+
+    for row, samples in enumerate(rows):
+        data = (pack(samples) + b'\x5a' * source_pitch)[:source_pitch]
+        q(f'write {source + source_pitch * row:#x} {len(data)} 0x{data.hex()}')
+    for core, mode, done in ((0x1e940000, 0x50080003, 1 << 9),
+                             (0x1e980000, 0x50080033, 1 << 11)):
+        chroma = mode == 0x50080033
+        data = b'\xa5' * (2 * target_pitch)
+        q(f'write {target:#x} {len(data)} 0x{data.hex()}')
+        q(f'writel {wrapper:#x} 0')
+        for invalid in (0x84020000, 0, 0x23800000):
+            program(core, mode, invalid)
+            assert q(f'readl {wrapper + 8:#x}') == 0
+        program(core, mode, 0x04030000)
+        assert q(f'readl {wrapper + 8:#x}') == done
+        assert q(f'readl {pending:#x}') & irq == 0
+        q(f'writel {wrapper + 8:#x} 0')
+        assert q(f'readl {wrapper + 8:#x}') == done
+        q(f'writel {wrapper:#x} {done:#x}')
+        assert q(f'readl {pending:#x}') & irq
+        for row, samples in enumerate(rows):
+            src = samples[-2:] * 2 if chroma else samples[-1:] * 4
+            expected = pack(samples + src).ljust(target_pitch, b'\xa5')
+            got = q(f'read {target + row * target_pitch:#x} {target_pitch}')
+            assert got.to_bytes(target_pitch, 'big') == expected
+        q(f'writel {wrapper + 4:#x} {done:#x}')
+        assert q(f'readl {wrapper + 8:#x}') == 0
+        assert q(f'readl {pending:#x}') & irq == 0
+
+
 def check_sensor_receiver(q, qmp):
     control = 0x16000408
     q(f'writeq {control:#x} 0x1000000010000000')
@@ -911,7 +965,7 @@ def main():
         (Path(tmp) / '6008x4008-10030755.grid').write_bytes(ldcha_grid)
         (Path(tmp) / '1284x860-10091f33.grid').write_bytes(b'truncated')
         env = {'S5M2_ISP_EXPERIMENTAL': '1', 'S5M2_SENSOR_SYNC': '1',
-               'S5M2_LDCHA_GRIDS': tmp}
+               'S5M2_LDCHA_GRIDS': tmp, 'S5M2_DCE_IDENTITY': '1'}
         with machine(args.qemu.resolve(), Path(tmp)) as (q, qmp):
             # V3.7 reads both channels on each SRO pipe when leaving live view.
             def sro_pipes(offset):
@@ -964,6 +1018,7 @@ def main():
             check(q, qmp)
             check_ldcha(q, ldcha_grid)
             check_ipu_versions(q)
+            check_dce(q)
             check_buffer_readers(q, qmp)
             check_sensor_receiver(q, qmp)
             check_sensor_flags(q, qmp)

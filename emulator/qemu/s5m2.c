@@ -1839,6 +1839,7 @@ enum {
 
 typedef struct S5M2IpuRegisters {
     MemoryRegion mmio;
+    struct S5M2Ipu *ipu;
     uint32_t *regs;
     unsigned size;
     unsigned version_offset;
@@ -1847,8 +1848,10 @@ typedef struct S5M2IpuRegisters {
 } S5M2IpuRegisters;
 
 typedef struct S5M2Ipu {
+    struct S5M2MachineState *machine;
     S5M2IpuRegisters wrapper;
     S5M2IpuRegisters core[4];
+    bool identity;
 } S5M2Ipu;
 
 #define S5M2_LTM_STRIDE 0x2000
@@ -6456,6 +6459,119 @@ static void s5m2_stu_reset(void *opaque)
     s5m2_ldcha_irq(stu, false);
 }
 
+enum {
+    IPU_INT_ENABLE = 0,
+    IPU_INT_CLEAR = 4,
+    IPU_INT_STATUS = 8,
+    IPU_INTID = 149,
+    DCE_WORK_BANK = 0x200,
+    DCE_RUN = 0x208,
+    DCE_DDR_BASE = 0x20008,
+    DCE_FIRST_DONE = 9,
+};
+
+static void s5m2_ipu_irq(S5M2Ipu *ipu)
+{
+    uint32_t *regs = ipu->wrapper.regs;
+    bool pending = regs[IPU_INT_STATUS / 4] & regs[IPU_INT_ENABLE / 4];
+
+    s5m2_rtos_peripheral_irq(ipu->machine, IPU_INTID - S5M2_GIC_INTERNAL,
+                            pending);
+}
+
+static uint64_t s5m2_dce_address(const uint32_t *regs, uint32_t offset)
+{
+    uint64_t base = (uint64_t)regs[DCE_DDR_BASE / 4] << 32 |
+                    regs[DCE_DDR_BASE / 4 + 1];
+
+    /* The still DCE port presents the CNR buffers in a 31-bit aperture. */
+    return 0x400000000ULL | ((base + offset) & 0x7fffffff);
+}
+
+static unsigned s5m2_dce_sample(const uint8_t *line, unsigned col)
+{
+    return ldl_le_p(line + (col / 3) * 4) >> ((col % 3) * 10) & 0x3ff;
+}
+
+static void s5m2_dce_process(S5M2IpuRegisters *bank)
+{
+    S5M2Ipu *ipu = bank->ipu;
+    MemoryRegion *ddr = MACHINE(ipu->machine)->ram;
+    uint64_t capacity = MIN(memory_region_size(ddr), 0x480000000ULL - S5M2_RAM_BASE);
+    const uint32_t *r = bank->regs;
+    uint32_t mode = r[0];
+    unsigned in_width = r[0x14 / 4] & 0xffff;
+    unsigned rows = r[0x14 / 4] >> 16;
+    unsigned out_width = r[0x38 / 4] & 0xffff;
+    unsigned in_pitch = r[0x18 / 4], out_pitch = r[0x3c / 4];
+    unsigned in_bytes = DIV_ROUND_UP(in_width, 3) * 4;
+    unsigned out_bytes = DIV_ROUND_UP(out_width, 3) * 4;
+    unsigned complete = in_width / 3;
+    bool chroma = mode == 0x50080033;
+    uint64_t source = s5m2_dce_address(r, r[0x10 / 4]) - S5M2_RAM_BASE;
+    uint64_t dest = s5m2_dce_address(r, r[0x34 / 4]) - S5M2_RAM_BASE;
+    uint64_t input_span, output_span;
+    uint8_t *ram;
+
+    /* Identity lens mode for the still path. Keep 10-bit samples packed and
+     * replicate the final luma sample or chroma pair across the right edge. */
+    if (!ipu->identity || (mode != 0x50080003 && !chroma) ||
+        r[DCE_WORK_BANK / 4] != 0 || !rows || !in_width ||
+        ((source | dest | in_pitch | out_pitch) & 15) ||
+        (in_width & 1) || out_width != in_width + 4 ||
+        (r[0x38 / 4] >> 16) != rows ||
+        in_bytes > in_pitch || out_bytes > out_pitch) {
+        return;
+    }
+    input_span = (uint64_t)(rows - 1) * in_pitch + in_bytes;
+    output_span = (uint64_t)(rows - 1) * out_pitch + out_bytes;
+    if (input_span > capacity || output_span > capacity ||
+        source > capacity - input_span || dest > capacity - output_span ||
+        (source < dest + output_span && dest < source + input_span)) {
+        return;
+    }
+
+    ram = memory_region_get_ram_ptr(ddr);
+    for (unsigned row = 0; row < rows; row++) {
+        const uint8_t *input = ram + source + (uint64_t)row * in_pitch;
+        uint8_t *output = ram + dest + (uint64_t)row * out_pitch;
+
+        memcpy(output, input, complete * 4);
+        for (unsigned word = complete; word < out_bytes / 4; word++) {
+            uint32_t packed = 0;
+
+            for (unsigned lane = 0; lane < 3 && word * 3 + lane < out_width;
+                 lane++) {
+                unsigned col = word * 3 + lane;
+                unsigned input_col = col;
+
+                if (col >= in_width) {
+                    input_col = in_width - (chroma ? 2 - (col & 1) : 1);
+                }
+                packed |= s5m2_dce_sample(input, input_col) << (lane * 10);
+            }
+            stl_le_p(output + word * 4, packed);
+        }
+    }
+    memory_region_set_dirty(ddr, dest, output_span);
+    ipu->wrapper.regs[IPU_INT_STATUS / 4] |=
+        BIT(DCE_FIRST_DONE + 2 * (bank - ipu->core));
+    s5m2_ipu_irq(ipu);
+}
+
+static void s5m2_ipu_reset(void *opaque)
+{
+    S5M2IpuRegisters *bank = opaque;
+    S5M2Ipu *ipu = bank->ipu;
+
+    memset(bank->regs, 0, bank->size);
+    if (bank != &ipu->wrapper) {
+        ipu->wrapper.regs[IPU_INT_STATUS / 4] &=
+            ~(3u << (DCE_FIRST_DONE + 2 * (bank - ipu->core)));
+    }
+    s5m2_ipu_irq(ipu);
+}
+
 static uint64_t s5m2_ipu_read(void *opaque, hwaddr offset, unsigned size)
 {
     S5M2IpuRegisters *bank = opaque;
@@ -6467,12 +6583,28 @@ static void s5m2_ipu_write(void *opaque, hwaddr offset, uint64_t value,
                            unsigned size)
 {
     S5M2IpuRegisters *bank = opaque;
+    S5M2Ipu *ipu = bank->ipu;
+    bool wrapper = bank == &ipu->wrapper;
 
     if (offset == bank->reset_offset) {
         if (value & 1) {
-            memset(bank->regs, 0, bank->size);
+            s5m2_ipu_reset(bank);
         }
-    } else if (offset != bank->version_offset) {
+    } else if (wrapper && offset == IPU_INT_CLEAR) {
+        bank->regs[IPU_INT_STATUS / 4] &= ~value;
+        s5m2_ipu_irq(ipu);
+    } else if (wrapper && offset == IPU_INT_ENABLE) {
+        bank->regs[IPU_INT_ENABLE / 4] = value;
+        s5m2_ipu_irq(ipu);
+    } else if (!wrapper && offset == DCE_RUN) {
+        bool start = value == 1 && bank->regs[DCE_RUN / 4] == 0;
+
+        bank->regs[DCE_RUN / 4] = value;
+        if (start) {
+            s5m2_dce_process(bank);
+        }
+    } else if (offset != bank->version_offset &&
+               !(wrapper && offset == IPU_INT_STATUS)) {
         bank->regs[offset / 4] = value;
     }
 }
@@ -6485,17 +6617,11 @@ static const MemoryRegionOps s5m2_ipu_ops = {
     .impl = { .min_access_size = 4, .max_access_size = 4 },
 };
 
-static void s5m2_ipu_reset(void *opaque)
-{
-    S5M2IpuRegisters *bank = opaque;
-
-    memset(bank->regs, 0, bank->size);
-}
-
 static void s5m2_create_ipu_bank(S5M2MachineState *s, MemoryRegion *sysmem,
                                 S5M2IpuRegisters *bank, hwaddr base,
                                 const char *name)
 {
+    bank->ipu = &s->ipu;
     bank->regs = g_malloc0(bank->size);
     memory_region_init_io(&bank->mmio, OBJECT(s), &s5m2_ipu_ops, bank, name,
                           bank->size);
@@ -6507,6 +6633,8 @@ static void s5m2_create_ipu(S5M2MachineState *s, MemoryRegion *sysmem)
 {
     S5M2Ipu *ipu = &s->ipu;
 
+    ipu->machine = s;
+    ipu->identity = g_strcmp0(getenv("S5M2_DCE_IDENTITY"), "1") == 0;
     ipu->wrapper.size = 0x1000;
     ipu->wrapper.version_offset = 0x0c;
     ipu->wrapper.version = 0x310;
