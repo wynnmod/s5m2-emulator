@@ -1837,6 +1837,20 @@ enum {
     LDCHA_INTID = 0x17c,
 };
 
+typedef struct S5M2IpuRegisters {
+    MemoryRegion mmio;
+    uint32_t *regs;
+    unsigned size;
+    unsigned version_offset;
+    uint32_t version;
+    unsigned reset_offset;
+} S5M2IpuRegisters;
+
+typedef struct S5M2Ipu {
+    S5M2IpuRegisters wrapper;
+    S5M2IpuRegisters core[4];
+} S5M2Ipu;
+
 #define S5M2_LTM_STRIDE 0x2000
 #define S5M2_LTM_AKICK_TRIGGER 0x008
 #define S5M2_LTM_MAP_TRIGGER 0x408
@@ -2326,6 +2340,7 @@ typedef struct S5M2MachineState {
     S5M2R2y r2y[S5M2_ISP_PIPES];
     S5M2Cnr cnr;
     S5M2Stu stu;
+    S5M2Ipu ipu;
     S5M2IspTriggers sen_filters;
     S5M2BufferReader buffer_reader0;
     S5M2BufferReader buffer_reader1;
@@ -6441,6 +6456,74 @@ static void s5m2_stu_reset(void *opaque)
     s5m2_ldcha_irq(stu, false);
 }
 
+static uint64_t s5m2_ipu_read(void *opaque, hwaddr offset, unsigned size)
+{
+    S5M2IpuRegisters *bank = opaque;
+
+    return offset == bank->version_offset ? bank->version : bank->regs[offset / 4];
+}
+
+static void s5m2_ipu_write(void *opaque, hwaddr offset, uint64_t value,
+                           unsigned size)
+{
+    S5M2IpuRegisters *bank = opaque;
+
+    if (offset == bank->reset_offset) {
+        if (value & 1) {
+            memset(bank->regs, 0, bank->size);
+        }
+    } else if (offset != bank->version_offset) {
+        bank->regs[offset / 4] = value;
+    }
+}
+
+static const MemoryRegionOps s5m2_ipu_ops = {
+    .read = s5m2_ipu_read,
+    .write = s5m2_ipu_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void s5m2_ipu_reset(void *opaque)
+{
+    S5M2IpuRegisters *bank = opaque;
+
+    memset(bank->regs, 0, bank->size);
+}
+
+static void s5m2_create_ipu_bank(S5M2MachineState *s, MemoryRegion *sysmem,
+                                S5M2IpuRegisters *bank, hwaddr base,
+                                const char *name)
+{
+    bank->regs = g_malloc0(bank->size);
+    memory_region_init_io(&bank->mmio, OBJECT(s), &s5m2_ipu_ops, bank, name,
+                          bank->size);
+    memory_region_add_subregion(sysmem, base, &bank->mmio);
+    qemu_register_reset(s5m2_ipu_reset, bank);
+}
+
+static void s5m2_create_ipu(S5M2MachineState *s, MemoryRegion *sysmem)
+{
+    S5M2Ipu *ipu = &s->ipu;
+
+    ipu->wrapper.size = 0x1000;
+    ipu->wrapper.version_offset = 0x0c;
+    ipu->wrapper.version = 0x310;
+    ipu->wrapper.reset_offset = 0x24;
+    s5m2_create_ipu_bank(s, sysmem, &ipu->wrapper, 0x1e800000, "s5m2.ipu");
+    for (unsigned core = 0; core < ARRAY_SIZE(ipu->core); core++) {
+        S5M2IpuRegisters *bank = &ipu->core[core];
+
+        bank->size = 0x20100;
+        bank->version_offset = 0x20000;
+        bank->version = 0x320;
+        bank->reset_offset = 0x20004;
+        s5m2_create_ipu_bank(s, sysmem, bank, 0x1e940000 + core * 0x40000,
+                             "s5m2.dce");
+    }
+}
+
 static void s5m2_create_rsz(S5M2MachineState *s, MemoryRegion *sysmem)
 {
     static const struct {
@@ -6574,6 +6657,7 @@ static void s5m2_create_isp_pipeline(S5M2MachineState *s, MemoryRegion *sysmem)
                           "s5m2.stu", sizeof(s->stu.regs));
     memory_region_add_subregion(sysmem, 0x17160000, &s->stu.mmio);
     qemu_register_reset(s5m2_stu_reset, &s->stu);
+    s5m2_create_ipu(s, sysmem);
 }
 
 static void s5m2_create_sensor_banks(S5M2MachineState *s, MemoryRegion *sysmem)
@@ -8204,6 +8288,12 @@ static void s5m2_machine_finalize(Object *obj)
         }
         qemu_unregister_reset(s5m2_cnr_reset, &s->cnr);
         qemu_unregister_reset(s5m2_stu_reset, &s->stu);
+        qemu_unregister_reset(s5m2_ipu_reset, &s->ipu.wrapper);
+        g_free(s->ipu.wrapper.regs);
+        for (unsigned core = 0; core < ARRAY_SIZE(s->ipu.core); core++) {
+            qemu_unregister_reset(s5m2_ipu_reset, &s->ipu.core[core]);
+            g_free(s->ipu.core[core].regs);
+        }
     }
     s5m2_image_spi_destroy(&s->image_spi);
     if (s->statistics.ram) {

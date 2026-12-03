@@ -147,6 +147,25 @@ def check_ldcha(q, grid):
     assert q(f'readl {pending:#x}') & irq == 0
 
 
+def check_ipu_versions(q):
+    wrapper = 0x1e800000
+    cores = [0x1e940000 + core * 0x40000 for core in range(4)]
+    assert q(f'readl {wrapper + 0x0c:#x}') == 0x310
+    q(f'writel {wrapper:#x} 0x3ffe00')
+    assert q(f'readl {wrapper:#x}') == 0x3ffe00
+    q(f'writel {wrapper + 0x24:#x} 1')
+    assert q(f'readl {wrapper + 0x24:#x}') == 0
+    assert q(f'readl {wrapper:#x}') == 0
+
+    for index, core in enumerate(cores):
+        q(f'writel {core + 0x20000:#x} 0xffffffff')
+        assert q(f'readl {core + 0x20000:#x}') == 0x320
+        q(f'writel {core + 0x2000:#x} {index + 1}')
+    q(f'writel {cores[2] + 0x20004:#x} 1')
+    assert q(f'readl {cores[2] + 0x20004:#x}') == 0
+    assert [q(f'readl {core + 0x2000:#x}') for core in cores] == [1, 2, 0, 4]
+
+
 def check_sensor_receiver(q, qmp):
     control = 0x16000408
     q(f'writeq {control:#x} 0x1000000010000000')
@@ -944,11 +963,13 @@ def main():
         with machine(args.qemu.resolve(), Path(tmp), env) as (q, qmp):
             check(q, qmp)
             check_ldcha(q, ldcha_grid)
+            check_ipu_versions(q)
             check_buffer_readers(q, qmp)
             check_sensor_receiver(q, qmp)
             check_sensor_flags(q, qmp)
         check_sro_pwch(args.qemu.resolve(), Path(tmp))
-    print('PASS: F_B2R/TDNR, SRO/LTM/R2Y/CNR DMA, STU/LDCHA DMA, SEN.P2M, frame configuration, '
+    print('PASS: F_B2R/TDNR, SRO/LTM/R2Y/CNR DMA, STU/LDCHA DMA, IPU/DCE, SEN.P2M, '
+          'frame configuration, '
           'zoom ports, reset, IEFW SRAM, buffer readers, sensor PHY, SLVS-EC and sensor W1C.')
 
 
