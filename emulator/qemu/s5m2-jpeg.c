@@ -408,6 +408,8 @@ static void jpeg_decode(S5M2Jpeg *j, bool header)
             JREG(j, J_C_LINES) = tjPlaneHeight(1, height, sampling);
             JREG(j, J_CORE_STATUS) = J_CORE_END;
             JREG(j, J_IRQ_STATUS) |= J_DMA_DONE;
+            JREG(j, J_INPUT) &= ~J_DMA_COMMAND;
+            JREG(j, J_OUTPUT) &= ~J_DMA_COMMAND;
         }
     }
     if (input) {
