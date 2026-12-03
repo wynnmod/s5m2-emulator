@@ -1779,6 +1779,19 @@ typedef struct S5M2IspTriggers {
     struct S5M2MachineState *sro_machine;
 } S5M2IspTriggers;
 
+#define S5M2_R2Y_F_INT_FLAG 0x000c
+#define S5M2_R2Y_AKICK_TRIGGER 0x8004
+#define S5M2_R2Y_AKICK_INT_FLAG 0x8014
+#define S5M2_R2Y_YY_INT_FLAG 0x9044
+#define S5M2_R2Y_READ_TRIGGER 0x9100
+#define S5M2_R2Y_WRITE_TRIGGER 0x9200
+#define S5M2_R2Y_YY_INT_FLAG2 0x9314
+
+typedef struct S5M2R2y {
+    MemoryRegion mmio;
+    uint32_t regs[0x9400 / 4];
+} S5M2R2y;
+
 #define S5M2_LTM_STRIDE 0x2000
 #define S5M2_LTM_AKICK_TRIGGER 0x008
 #define S5M2_LTM_MAP_TRIGGER 0x408
@@ -2264,7 +2277,7 @@ typedef struct S5M2MachineState {
     S5M2IspTriggers sro;
     S5M2SroRegisters sro_registers[S5M2_ISP_PIPES];
     uint8_t *sro_output[ARRAY_SIZE(s5m2_sro_windows)];
-    S5M2IspTriggers r2y[2];
+    S5M2R2y r2y[S5M2_ISP_PIPES];
     S5M2IspTriggers sen_filters;
     S5M2BufferReader buffer_reader0;
     S5M2BufferReader buffer_reader1;
@@ -5396,6 +5409,54 @@ static void s5m2_isp_trigger_reset(void *opaque)
     }
 }
 
+static uint64_t s5m2_r2y_read(void *opaque, hwaddr off, unsigned size)
+{
+    S5M2R2y *r2y = opaque;
+
+    return r2y->regs[off / 4];
+}
+
+static void s5m2_r2y_write(void *opaque, hwaddr off, uint64_t value, unsigned size)
+{
+    S5M2R2y *r2y = opaque;
+    uint32_t *reg = &r2y->regs[off / 4];
+
+    switch (off) {
+    case S5M2_R2Y_AKICK_TRIGGER:
+    case S5M2_R2Y_READ_TRIGGER:
+    case S5M2_R2Y_WRITE_TRIGGER:
+        *reg = deposit32(value, 0, 2, (value & 3) == 1 ? 1 : 2);
+        break;
+    case S5M2_R2Y_F_INT_FLAG:
+    case S5M2_R2Y_AKICK_INT_FLAG:
+    case S5M2_R2Y_YY_INT_FLAG:
+    case S5M2_R2Y_YY_INT_FLAG2:
+        *reg &= ~(uint32_t)value;
+        break;
+    default:
+        *reg = value;
+        break;
+    }
+}
+
+static const MemoryRegionOps s5m2_r2y_ops = {
+    .read = s5m2_r2y_read,
+    .write = s5m2_r2y_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void s5m2_r2y_reset(void *opaque)
+{
+    S5M2R2y *r2y = opaque;
+
+    memset(r2y->regs, 0, sizeof(r2y->regs));
+    r2y->regs[S5M2_R2Y_AKICK_TRIGGER / 4] = 2;
+    r2y->regs[S5M2_R2Y_READ_TRIGGER / 4] = 2;
+    r2y->regs[S5M2_R2Y_WRITE_TRIGGER / 4] = 2;
+}
+
 static void s5m2_ltm_irq(S5M2Ltm *ltm, unsigned pipe)
 {
     const uint32_t *r = ltm->regs[pipe];
@@ -6020,9 +6081,6 @@ static void s5m2_create_isp_pipeline(S5M2MachineState *s, MemoryRegion *sysmem)
         0x7000, 0x7100, 0x7200, 0x7300,
     };
     static const unsigned b2r[] = { 0x004, 0x800, 0xa80, 0xc00 };
-    /* IM_R2Y_Akick_Stop (+4) and IM_R2Y_Stop (+0x1100 and +0x1200)
-     * poll bits 1:0. Pipe 0 also reads 2 in those bits in the camera dump. */
-    static const unsigned r2y[] = { 0x004, 0x1100, 0x1200 };
     /* ce_imgpipe_b2b_wait_stop_all checks these on each pipe. */
     static const unsigned b2b[] = {
         0x0200, 0x0300, 0x0800, 0x1000, 0x1200, 0x1400, 0x1800,
@@ -6068,9 +6126,13 @@ static void s5m2_create_isp_pipeline(S5M2MachineState *s, MemoryRegion *sysmem)
                              0x16100000, 0x8000, true,
                              sro, ARRAY_SIZE(sro));
     for (unsigned pipe = 0; pipe < ARRAY_SIZE(s->r2y); pipe++) {
-        s5m2_create_isp_triggers(s, &s->r2y[pipe], sysmem, "s5m2.r2y",
-                                 0x16308000 + pipe * 0x80000, 0x1204, false,
-                                 r2y, ARRAY_SIZE(r2y));
+        S5M2R2y *r2y = &s->r2y[pipe];
+
+        memory_region_init_io(&r2y->mmio, OBJECT(s), &s5m2_r2y_ops, r2y,
+                              "s5m2.r2y", sizeof(r2y->regs));
+        memory_region_add_subregion(sysmem, 0x16300000 + pipe * 0x80000,
+                                    &r2y->mmio);
+        qemu_register_reset(s5m2_r2y_reset, r2y);
     }
 }
 
@@ -7698,7 +7760,7 @@ static void s5m2_machine_finalize(Object *obj)
             g_free(s->sro_output[i]);
         }
         for (unsigned pipe = 0; pipe < ARRAY_SIZE(s->r2y); pipe++) {
-            qemu_unregister_reset(s5m2_isp_trigger_reset, &s->r2y[pipe]);
+            qemu_unregister_reset(s5m2_r2y_reset, &s->r2y[pipe]);
         }
     }
     s5m2_image_spi_destroy(&s->image_spi);

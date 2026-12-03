@@ -150,6 +150,7 @@ def check_sensor_flags(q, qmp):
 
 def check_r2y(q, qmp):
     # The three triggers on each R2Y pipe start and stop independently.
+    first, second = 0x16300000, 0x16380000
     regs = [base + off for base in (0x16308000, 0x16388000)
             for off in (0x004, 0x1100, 0x1200)]
     for reg in regs:
@@ -159,11 +160,31 @@ def check_r2y(q, qmp):
     for reg in regs[:3]:
         q(f'writel {reg:#x} 0')
     assert tuple(q(f'readl {reg:#x}') for reg in regs) == (2, 2, 2, 1, 1, 1)
+    for offset, value in ((0x8, 0x12), (0x114, 0x10), (0x33a0, 0x2000200),
+                          (0x9040, 0x330731), (0x9318, 1)):
+        q(f'writel {second + offset:#x} {value:#x}')
+        assert q(f'readl {second + offset:#x}') == value
+        assert q(f'readl {first + offset:#x}') == 0
+    for offset, address in ((0x9120, 0x5f95c4000), (0x9128, 0x5fc6b1000),
+                            (0x9210, 0x462201280), (0x9218, 0x464346280)):
+        q(f'writeq {second + offset:#x} {address:#x}')
+        assert q(f'readq {second + offset:#x}') == address
+        assert q(f'readq {first + offset:#x}') == 0
+    for offset in (0xc, 0x8014, 0x9044, 0x9314):
+        q(f'writel {second + offset:#x} 0xffffffff')
+        assert q(f'readl {second + offset:#x}') == 0
+    q(f'writel {second + 0x8004:#x} 0x11')
+    assert q(f'readl {second + 0x8004:#x}') == 0x11
+    q(f'writel {second + 0x8004:#x} 0x10')
+    assert q(f'readl {second + 0x8004:#x}') == 0x12
+    q(f'writel {second + 0x8004:#x} 0x11')
     qmp('system_reset')
     deadline = time.monotonic() + 5
     while q(f'readl {regs[-1]:#x}') != 2 and time.monotonic() < deadline:
         time.sleep(.02)
     assert all(q(f'readl {reg:#x}') == 2 for reg in regs)
+    assert q(f'readq {second + 0x9120:#x}') == 0
+    assert q(f'readl {second + 0x9040:#x}') == 0
 
 
 def check_sro(q, qmp):
