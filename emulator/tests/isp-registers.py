@@ -149,8 +149,14 @@ def check_sensor_flags(q, qmp):
 
 
 def check_r2y(q, qmp):
-    # The three triggers on each R2Y pipe start and stop independently.
+    # F_R2Y start/stop is separate from the three triggers in the DMA bank.
     first, second = 0x16300000, 0x16380000
+    assert q(f'readl {second:#x}') == 0x200
+    q(f'writel {second:#x} 0x80100')
+    assert q(f'readl {second:#x}') == 0x80100
+    assert q(f'readl {first:#x}') == 0x200
+    q(f'writel {second:#x} 0x80000')
+    assert q(f'readl {second:#x}') == 0x80200
     regs = [base + off for base in (0x16308000, 0x16388000)
             for off in (0x004, 0x1100, 0x1200)]
     for reg in regs:
@@ -185,6 +191,7 @@ def check_r2y(q, qmp):
     assert all(q(f'readl {reg:#x}') == 2 for reg in regs)
     assert q(f'readq {second + 0x9120:#x}') == 0
     assert q(f'readl {second + 0x9040:#x}') == 0
+    assert q(f'readl {second:#x}') == 0x200
 
 
 def check_sro(q, qmp):

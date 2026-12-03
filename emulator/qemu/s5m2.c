@@ -1779,6 +1779,7 @@ typedef struct S5M2IspTriggers {
     struct S5M2MachineState *sro_machine;
 } S5M2IspTriggers;
 
+#define S5M2_R2Y_F_CONTROL 0x0000
 #define S5M2_R2Y_F_INT_FLAG 0x000c
 #define S5M2_R2Y_AKICK_TRIGGER 0x8004
 #define S5M2_R2Y_AKICK_INT_FLAG 0x8014
@@ -5422,6 +5423,10 @@ static void s5m2_r2y_write(void *opaque, hwaddr off, uint64_t value, unsigned si
     uint32_t *reg = &r2y->regs[off / 4];
 
     switch (off) {
+    case S5M2_R2Y_F_CONTROL:
+        /* F_R2Y uses bits 9:8 for the same start/stop handshake. */
+        *reg = deposit32(value, 8, 2, extract32(value, 8, 2) == 1 ? 1 : 2);
+        break;
     case S5M2_R2Y_AKICK_TRIGGER:
     case S5M2_R2Y_READ_TRIGGER:
     case S5M2_R2Y_WRITE_TRIGGER:
@@ -5452,6 +5457,7 @@ static void s5m2_r2y_reset(void *opaque)
     S5M2R2y *r2y = opaque;
 
     memset(r2y->regs, 0, sizeof(r2y->regs));
+    r2y->regs[S5M2_R2Y_F_CONTROL / 4] = 0x200;
     r2y->regs[S5M2_R2Y_AKICK_TRIGGER / 4] = 2;
     r2y->regs[S5M2_R2Y_READ_TRIGGER / 4] = 2;
     r2y->regs[S5M2_R2Y_WRITE_TRIGGER / 4] = 2;
