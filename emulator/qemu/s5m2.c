@@ -4080,25 +4080,33 @@ static S5M2VgPathResult s5m2_vg_edges(S5M2VgPath *path, const uint8_t *data,
 {
     for (unsigned pos = 0; pos < length && path->edges->len < 8192;) {
         unsigned op = data[pos++] & 0x1f;
+        bool relative;
         unsigned points;
         S5M2VgPoint curve[3];
         S5M2VgPoint next;
 
-        if (op <= 2) {
-            s5m2_vg_close_contour(path);
-        }
         if (op == 0) {
+            s5m2_vg_close_contour(path);
             return S5M2_VG_PATH_COMPLETE;
         }
         if (op == 1) {
+            if (path->open) {
+                s5m2_vg_close_contour(path);
+                path->current = path->first;
+            }
             continue;
         }
         if (op == 10) {
             /* BREAK terminates the DATA packet, leaving the contour open. */
             return S5M2_VG_PATH_CONTINUES;
         }
+        relative = op & 1;
+        op &= ~1u;
         if (op != 2 && op != 4 && op != 6 && op != 8) {
             return S5M2_VG_PATH_INVALID;
+        }
+        if (op == 2) {
+            s5m2_vg_close_contour(path);
         }
         points = op < 6 ? 1 : op / 2 - 1;
         /* Segment opcodes are bytes. Only the float coordinates are aligned. */
@@ -4108,6 +4116,11 @@ static S5M2VgPathResult s5m2_vg_edges(S5M2VgPath *path, const uint8_t *data,
         }
         for (unsigned i = 0; i < points; i++, pos += 8) {
             curve[i] = s5m2_vg_point(data + pos, matrix);
+            if (relative) {
+                /* All deltas in a segment are relative to its start point. */
+                curve[i].x += path->current.x;
+                curve[i].y += path->current.y;
+            }
             if (!isfinite(curve[i].x) || !isfinite(curve[i].y)) {
                 return S5M2_VG_PATH_INVALID;
             }
@@ -4374,6 +4387,7 @@ static bool s5m2_vg_draw_path(S5M2MachineState *s, S5M2VgPath *path,
     }
     if (!path->continued) {
         g_array_set_size(edges, 0);
+        path->current = (S5M2VgPoint){0};
         path->open = false;
     }
     result = s5m2_vg_edges(path, data, length, matrix);

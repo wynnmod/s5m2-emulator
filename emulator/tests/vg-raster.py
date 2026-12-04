@@ -64,9 +64,31 @@ def check_raster(q):
     assert pixel(3, 4) == 0, "opposite winding should leave a hole"
     assert pixel(1, 1) == 0x8f7b7b7b, "partial coverage should premultiply ARGB"
 
+    def data_packet(payload):
+        payload += bytes(-len(payload) % 8)
+        return struct.pack("<II", 0x40000000 | (len(payload) // 8), 0) + payload
+
+    start = (struct.pack("<IffIffIffff", 3, 2, 2, 0x25, 6, 0, 7, 0, 2, 0, 4)
+             + b"\x0a")
+    # Close has a one-byte opcode. Its following relative move uses the
+    # first point of the closed contour as its origin.
+    finish = (struct.pack("<Iff", 5, -6, 0) + b"\x01\x03\x00\x00"
+              + struct.pack("<ffIffffffIffIff", 9, 0, 9, 1, 0, 2, 0, 3, 0,
+                            0x45, 0, 3, 5, -3, 0) + b"\x01\x00")
+    independent = struct.pack("<IffIffIffIff", 3, 0, 0, 5, 1, 0, 5, 0, 1, 5, -1, 0) + b"\0"
+    stream = (data_packet(start) + data_packet(finish) + data_packet(independent)
+              + bytes(8))
+    write(COMMANDS, stream)
+    register(0x28f4, 1)
+    draw(0x103)
+    assert pixel(4, 3) == 0xffdcdcdc, "relative line must continue after BREAK"
+    assert pixel(10, 3) == 0, "separate relative contours must keep their gap"
+    assert pixel(12, 3) == 0xffdcdcdc, "CLOSE restores the origin of a relative move"
+    assert pixel(0, 0) == 0xffdcdcdc, "a new path must start at the default origin"
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="s5m2-vg-", dir="/tmp") as tmp:
         with machine(DEFAULT_QEMU, Path(tmp), {"S5M2_GPU_VG": "gc355"}) as (q, _):
             check_raster(q)
-    print("PASS: GC355 even-odd, non-zero overlap, negative winding hole and coverage.")
+    print("PASS: GC355 winding, coverage and relative paths across DATA packets.")
