@@ -10,6 +10,7 @@ from s5m2_qtest import DEFAULT_QEMU, machine
 NAND_SIZE = 0x20000 * 2112
 RAW_BLOCK = 64 * 2112
 WORD = 0x12345678
+SHARED_COMMEM = 0x4ac000000
 
 
 def check(q):
@@ -64,6 +65,19 @@ def check_interrupts(q):
     assert q('readl 0x19800128') == 0 and not irq_pending()
 
 
+def check_power_cycle(q, record, writable):
+    q('writel 0x0d152200 0x100')
+    q('writel 0x0d154024 1')
+    assert not record.exists(), 'power cycle before APU standby'
+    q('writel 0x1e00402c 1')
+    q('writel 0x0d152204 1')
+    q('writel 0x0d154024 1')
+    assert not record.exists(), 'power cycle for a different mailbox request'
+    q('writel 0x0d152204 0')
+    q('writel 0x0d154024 1')
+    assert record.exists() == writable
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--qemu', type=Path, default=DEFAULT_QEMU)
@@ -72,24 +86,31 @@ def main():
         directory = Path(temp)
         rtos = directory / 'rtos.bin'
         rtos.write_bytes(b'\x00')
-        for writable in (False, True):
+        record = directory / 'guest-reset'
+        # Camera UI RAM covers shared_commem; with 512 MiB it needs a RAM tail.
+        for writable, ram_size in ((False, '512M'), (True, '4041M')):
             nand = directory / 'nand.raw'
             with nand.open('wb') as stream:
                 stream.write(b'\xff' * RAW_BLOCK + b'\x00' * RAW_BLOCK)
                 stream.truncate(NAND_SIZE)
             env = {'S5M2_NAND_RAW': str(nand), 'S5M2_NAND_CMD': '1',
-                   'S5M2_RTOS': str(rtos)}
+                   'S5M2_RTOS': str(rtos), 'S5M2_EXTRA_MEM': '1',
+                   'S5M2_PROGRESS_TRACE': '1',
+                   'S5M2_NAND_REBOOT_OUT': str(record)}
             if writable:
                 env['S5M2_NAND_WRITEBACK'] = '1'
-            with machine(args.qemu.resolve(), directory, env) as (q, qmp):
+            with machine(args.qemu.resolve(), directory, env, ram_size=ram_size) as (q, qmp):
+                q(f'writel {SHARED_COMMEM:#x} {WORD:#x}')
                 check(q)
                 check_interrupts(q)
+                check_power_cycle(q, record, writable)
                 qmp('quit')
+            assert 'COMMEM #1 | 78 56 34 12 ' in (directory / 'qemu.log').read_text()
             with nand.open('rb') as stream:
                 assert stream.read(4) == (WORD.to_bytes(4, 'little') if writable else b'\xff' * 4)
                 stream.seek(RAW_BLOCK)
                 assert stream.read(RAW_BLOCK) == bytes([255 if writable else 0]) * RAW_BLOCK
-    print('NAND private writes, writeback and thread IRQs OK')
+    print('NAND writeback, IRQs, snapshots and guest power cycle OK')
 
 
 if __name__ == '__main__':

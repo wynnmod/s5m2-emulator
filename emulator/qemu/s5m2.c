@@ -46,6 +46,7 @@
 #include "sysemu/blockdev.h"
 #include "sysemu/sysemu.h"
 #include "sysemu/reset.h"
+#include "sysemu/runstate.h"
 #include "qemu/timer.h"
 #include "chardev/char-fe.h"
 #include "ui/console.h"
@@ -325,6 +326,8 @@ static const uint32_t s5m2_rtos_tramp[] = {
 #define S5M2_TICK_UNDERFLOW  BIT(2)
 #define S5M2_TICK_COUNT_EN   BIT(1)
 #define S5M2_TICK_TRIGGER    BIT(0)
+#define S5M2_UPDATE_STATUS   0x0df8003cULL
+
 #define S5M2_NAND_BASE        0x19800000ULL
 #define S5M2_NAND_CMD_SIZE    0x1100
 #define S5M2_NAND_SPI         199
@@ -410,6 +413,8 @@ static const uint32_t s5m2_rtos_tramp[] = {
 #define S5M2_BIS_DATA_BASE    0x1E000000ULL
 #define S5M2_BIS_DATA_SIZE    0x20000
 #define S5M2_BIS_MAILBOX      0x4000
+#define S5M2_BIS_STANDBY     0x2c
+#define S5M2_APU_STANDBY_ACK BIT(3)
 #define S5M2_BIS_CONFIG       0x8000
 #define S5M2_BIS_WORK         0x10000
 #define S5M2_BIS_REPLY        0x18000
@@ -2117,6 +2122,7 @@ typedef struct S5M2Bis {
     S5M2BisRing rings[2];
     uint16_t servo_state;
     bool online;
+    bool standby;
 } S5M2Bis;
 
 typedef struct S5M2BisSpi {
@@ -2392,6 +2398,12 @@ typedef struct S5M2MachineState {
     MemoryRegion nand_buffer;
     MemoryRegion nand_dma_window;
     MemoryRegion nand_cmd;
+    MemoryRegion update_status;
+    bool progress_trace;
+    uint64_t progress_reads;
+    uint32_t progress_last_read;
+    uint64_t programmed_pages;
+    uint64_t erased_blocks;
     MemoryRegion lens_gpio;
     uint8_t *nand_raw;
     int nand_fd;
@@ -2663,6 +2675,83 @@ static void s5m2_create_sd_slots(S5M2MachineState *s, MemoryRegion *sysmem)
     }
 }
 
+/* Trace this word in place so byte/halfword stores retain RAM semantics. */
+static uint8_t *s5m2_update_word(void)
+{
+    return (uint8_t *)memory_region_get_ram_ptr(&s5m2_lodram3) +
+           (S5M2_UPDATE_STATUS - S5M2_RTOS_LODRAM3);
+}
+
+static void s5m2_progress_log(S5M2MachineState *s, const char *op,
+                              hwaddr off, unsigned size, uint32_t word)
+{
+    fprintf(stderr, "PROGRESS %s addr=0x%08" PRIx64 " size=%u word=0x%08x"
+            " cpu=%d pc=0x%" PRIx64 " reads=%" PRIu64 " pages=%" PRIu64
+            " erases=%" PRIu64 "\n", op, S5M2_UPDATE_STATUS + (uint64_t)off,
+            size, word, current_cpu ? current_cpu->cpu_index : -1,
+            current_cpu ? ARM_CPU(current_cpu)->env.pc : 0, s->progress_reads,
+            s->programmed_pages, s->erased_blocks);
+}
+
+static uint64_t s5m2_update_read(void *opaque, hwaddr off, unsigned size)
+{
+    S5M2MachineState *s = opaque;
+    uint32_t word = ldl_le_p(s5m2_update_word());
+
+    if (s->bis.standby) {
+        word |= S5M2_APU_STANDBY_ACK;
+    }
+    if (s->progress_trace) {
+        s->progress_reads++;
+        if (is_power_of_2(s->progress_reads) || word != s->progress_last_read) {
+            s5m2_progress_log(s, "read", off, size, word);
+        }
+        s->progress_last_read = word;
+    }
+    return extract32(word, off * 8, size * 8);
+}
+
+static void s5m2_update_write(void *opaque, hwaddr off, uint64_t val,
+                              unsigned size)
+{
+    S5M2MachineState *s = opaque;
+    uint8_t *ptr = s5m2_update_word();
+    uint32_t word = deposit32(ldl_le_p(ptr), off * 8, size * 8, val);
+
+    stl_le_p(ptr, word);
+    memory_region_set_dirty(&s5m2_lodram3,
+                            S5M2_UPDATE_STATUS - S5M2_RTOS_LODRAM3, 4);
+    if (s->progress_trace) {
+        s5m2_progress_log(s, "write", off, size, word);
+    }
+}
+
+/* 抓一帧 shared_commem 前 256 字节，用来找出随安装推进的字段。 */
+static void s5m2_commem_snapshot(uint64_t tag)
+{
+    uint8_t snapshot[0x100];
+
+    /* The shared range may be backed by the main DDR or a RAM tail. */
+    if (address_space_read(&address_space_memory, S5M2_COMMEM_BASE,
+                           MEMTXATTRS_UNSPECIFIED, snapshot,
+                           sizeof(snapshot)) != MEMTX_OK) {
+        fprintf(stderr, "COMMEM #%" PRIu64 " unavailable\n", tag);
+        return;
+    }
+    fprintf(stderr, "COMMEM #%" PRIu64, tag);
+    for (unsigned i = 0; i < sizeof(snapshot); i++) {
+        fprintf(stderr, "%s%02x", (i % 16) ? " " : " | ", snapshot[i]);
+    }
+    fprintf(stderr, "\n");
+}
+
+static const MemoryRegionOps s5m2_update_ops = {
+    .read = s5m2_update_read,
+    .write = s5m2_update_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
 /* Minimal Cadence HP-NFC command engine, behind S5M2_NAND_CMD. */
 static void s5m2_nand_update_irq(S5M2MachineState *s)
 {
@@ -2864,9 +2953,20 @@ static void s5m2_nand_write(void *opaque, hwaddr off, uint64_t value,
             break;
         case 0x40202100:
             ok = s5m2_nand_transfer_pages(s, value, true);
+            if (ok && s->progress_trace) {
+                s->programmed_pages += (value & 0xff) + 1;
+            }
             break;
         case 0x40001000:
             ok = s5m2_nand_erase_block(s);
+            if (ok && s->progress_trace) {
+                s->erased_blocks++;
+                if (is_power_of_2(s->erased_blocks)) {
+                    s5m2_progress_log(s, "erase", 0, 4,
+                                      ldl_le_p(s5m2_update_word()));
+                    s5m2_commem_snapshot(s->erased_blocks);
+                }
+            }
             break;
         }
         if (!ok) {
@@ -3447,6 +3547,11 @@ static void s5m2_bis_write(void *opaque, hwaddr offset, uint64_t value,
         bis->online = true;
         s5m2_bis_process(bis);
     }
+    if (offset == S5M2_BIS_STANDBY) {
+        /* The stabilizer APU is idle once its commands have been serviced. */
+        s5m2_bis_process(bis);
+        bis->standby = value & BIT(0);
+    }
 }
 
 static const MemoryRegionOps s5m2_bis_ops = {
@@ -3464,6 +3569,7 @@ static void s5m2_bis_reset(void *opaque)
     memset(bis->regs, 0, sizeof(bis->regs));
     memset(bis->rings, 0, sizeof(bis->rings));
     bis->online = false;
+    bis->standby = false;
     bis->servo_state = 0;
     stw_le_p((uint8_t *)memory_region_get_ram_ptr(&bis->data) + S5M2_BIS_OUTPUT_HEADER, 0);
     stl_le_p(bis->regs, 1);
@@ -7329,11 +7435,45 @@ static void s5m2_stage_rtos_payload(S5M2MachineState *s, const char *path,
  * 从核自旋等 [0x1_17D26A98] == 0，而它被置成了 2。
  * 最小桥接：doorbell 被写 1 时把等待标志清零。 */
 #define S5M2_DOORBELL_OFF    0x4024ULL      /* 0xD154024 */
+#define S5M2_PLATFORM_MAILBOX 0x2200       /* 0xD152200 */
+#define S5M2_PLATFORM_REBOOT 0x00000100U
 #define S5M2_USIO_CLOCK_OFF  0x4170ULL      /* 0xD154170 */
 #define S5M2_USIO_CLOCK_100MHZ 3U
 #define S5M2_RTOS_WAITFLAG   0x117D26A98ULL
 
 static uint8_t s5m2_doorbell_ram[0x10000];
+
+static bool s5m2_platform_reboot(S5M2MachineState *s)
+{
+    const uint8_t *message = s5m2_doorbell_ram + S5M2_PLATFORM_MAILBOX;
+    const char *record = getenv("S5M2_NAND_REBOOT_OUT");
+    g_autoptr(GError) error = NULL;
+    g_autofree char *rtc = NULL;
+
+    /* The updater parks the stabilizer, then supplies a 16-byte power-cycle
+     * request and stops executing on the calling core. */
+    if (!record || !s->nand_writeback || !s->bis.standby ||
+        ldl_le_p(message) != S5M2_PLATFORM_REBOOT || ldl_le_p(message + 4) ||
+        ldq_le_p(message + 8)) {
+        return false;
+    }
+    if (qemu_msync(s->nand_raw, S5M2_NAND_RAW_SIZE, s->nand_fd) < 0) {
+        error_report("s5m2: cannot flush NAND for power cycle: %s",
+                     strerror(errno));
+        return true;
+    }
+    if (s->micon_rtc.valid) {
+        rtc = g_strdup_printf("%" PRId64 "\n", s->micon_rtc.offset);
+    }
+    if (!g_file_set_contents(record, rtc ? rtc : "", -1, &error)) {
+        error_report("s5m2: cannot record the guest power cycle: %s",
+                     error->message);
+        return true;
+    }
+    info_report("s5m2: guest requested a power cycle after NAND update");
+    qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+    return true;
+}
 
 static uint64_t s5m2_lens_gpio_read(void *opaque, hwaddr offset, unsigned size)
 {
@@ -7446,6 +7586,9 @@ static void s5m2_doorbell_write(void *opaque, hwaddr off, uint64_t val, unsigned
     memcpy(s5m2_doorbell_ram + off, &val, size);
 
     if (off == S5M2_DOORBELL_OFF && (val & 1) && ms && !ms->loader1_board) {
+        if (s5m2_platform_reboot(ms)) {
+            return;
+        }
         /* 第 164 轮：真实 DTB 里 ipcu 通道用的中断是 SPI 25/26
          *   snrtos0@6 interrupts = <0 0x19 4>  -> SPI 25
          *   snrtos0@7 interrupts = <0 0x1a 4>  -> SPI 26
@@ -8190,6 +8333,13 @@ static void s5m2_init(MachineState *machine)
         memory_region_init_ram(&s5m2_lodram3, NULL, "s5m2.lodram3",
                                S5M2_RTOS_LODRAM3_SZ, &error_fatal);
         memory_region_add_subregion(sysmem, S5M2_RTOS_LODRAM3, &s5m2_lodram3);
+        s->progress_trace = g_strcmp0(getenv("S5M2_PROGRESS_TRACE"), "1") == 0;
+        if (has_payload || s->progress_trace) {
+            memory_region_init_io(&s->update_status, OBJECT(s), &s5m2_update_ops,
+                                  s, "s5m2.apu-status", 4);
+            memory_region_add_subregion_overlap(&s5m2_lodram3,
+                S5M2_UPDATE_STATUS - S5M2_RTOS_LODRAM3, &s->update_status, 1);
+        }
         info_report("s5m2: 低区 DRAM 0x%" HWADDR_PRIx "+0x%" HWADDR_PRIx
                     "、0x%" HWADDR_PRIx "+0x%" HWADDR_PRIx,
                     (hwaddr)S5M2_RTOS_LODRAM1, (hwaddr)S5M2_RTOS_LODRAM1_SZ,

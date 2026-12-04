@@ -61,7 +61,9 @@ cp "$d/nand.raw" work/update-nand.raw
   --nand-writeback --sd-image /path/to/v37-card.raw
 ```
 
-安装写盘完成后退出 QEMU，再使用同一张 NAND 启动。启动器按 NAND 中的分区表和逻辑块映射提取 Linux、RTOS 和根文件系统。机身版本页实测显示 `Ver.3.74`。当前仍需要手动结束旧实例并重新启动。
+升级画面由相机固件绘制。原厂固件写完后会请求防抖副处理器待机，再发出整机重启请求。收到重启请求后，QEMU 同步 NAND 文件，启动器从同一份镜像加载 Linux、RTOS 和根文件系统。重新进入机身版本页核对 `Ver.3.74`。
+
+也可以从已经写好的镜像单独冷启动：
 
 ```sh
 ./emulator/run.sh --camera-ui --nand-raw work/update-nand.raw --boot-from-nand

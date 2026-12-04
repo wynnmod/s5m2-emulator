@@ -69,6 +69,7 @@ BOOT_FROM_NAND=0
 RTOS_SD_BOOT=0
 RTOS_SD_BUNDLE=0
 NAND_BOOT_TMP=""
+NAND_REBOOT_TMP=""
 REAR_CONTROLS=0
 REAR_CONTROLS_TMP=""
 REAR_CONTROLS_PID=""
@@ -142,6 +143,9 @@ cleanup() {
     fi
     if [[ -n "$NAND_BOOT_TMP" ]]; then
         rm -rf "$NAND_BOOT_TMP"
+    fi
+    if [[ -n "$NAND_REBOOT_TMP" ]]; then
+        rm -rf "$NAND_REBOOT_TMP"
     fi
 }
 
@@ -226,6 +230,11 @@ fi
 if [[ "$MODE" == "camera-ui" ]]; then
     # 4 GiB physical DRAM, including the separately mapped 55 MiB boot area.
     [[ "$RAM" != "160M" ]] || RAM=4041M
+    if [[ "$NAND_WRITEBACK" == "1" && "$TIMEOUT" == "0" ]]; then
+        NAND_REBOOT_TMP="$(mktemp -d "${TMPDIR:-/tmp}/s5m2-power.XXXXXX")"
+        trap cleanup EXIT
+        export S5M2_NAND_REBOOT_OUT="$NAND_REBOOT_TMP/guest-reset"
+    fi
     # Let the RTOS initialize ICC before Linux userspace sends its startup event.
     CAMERA_ROOT_DELAY=" rootdelay=30"
     MODE="camera"
@@ -302,11 +311,42 @@ run_with_timeout() {
         else
             wait "$pid"
         fi
-    elif [[ -n "$NAND_BOOT_TMP" || -n "$REAR_CONTROLS_TMP" ]]; then
+    elif [[ -n "$NAND_BOOT_TMP" || -n "$REAR_CONTROLS_TMP" || -n "$NAND_REBOOT_TMP" ]]; then
         "$@"
     else
         exec "$@"
     fi
+}
+
+restart_from_nand() {
+    local rtc
+    local restart=(--camera-ui --boot-from-nand --nand-raw "$NAND_RAW" --nand-writeback
+                   --display "$DISPLAY_OPT" --ram "$RAM" --smp "$SMP")
+
+    if [[ -n "$SERIAL" ]]; then
+        restart+=(--serial "$SERIAL")
+    fi
+    if [[ -n "$APPEND" ]]; then
+        restart+=(--args "$APPEND")
+    fi
+    if [[ -n "$PREVIEW_RGB" ]]; then
+        restart+=(--preview-rgb "$PREVIEW_RGB")
+    fi
+    if [[ "$NO_CARD" == "1" ]]; then
+        restart+=(--no-card)
+    fi
+    if [[ "$REAR_CONTROLS" == "1" ]]; then
+        restart+=(--rear-controls)
+    fi
+    rtc="$(cat "$S5M2_NAND_REBOOT_OUT")"
+    if [[ "$rtc" =~ ^-?[0-9]+$ ]]; then
+        export S5M2_RTC_OFFSET="$rtc"
+    fi
+    # The next boot obtains the firmware components from the updated NAND.
+    unset S5M2_NAND_REBOOT_OUT S5M2_RTOS S5M2_RTOS_PAYLOAD S5M2_RTOS_LZ4
+    cleanup
+    trap - EXIT
+    exec "$HERE/run.sh" "${restart[@]}" --qemu-args "$@"
 }
 
 case "$MODE" in
@@ -417,6 +457,7 @@ full|kernel)
         fi
         export S5M2_NAND_RAW="$NAND_RAW" S5M2_NAND_CMD=1
     fi
+    restart_qemu_args=( ${QEMU_EXTRA[@]+"${QEMU_EXTRA[@]}"} )
     if [[ "$REAR_CONTROLS" == "1" ]]; then
         prepare_rear_controls
     fi
@@ -424,5 +465,8 @@ full|kernel)
           "${BOOT[@]}" -no-reboot ${QEMU_EXTRA[@]+"${QEMU_EXTRA[@]}"} )
     echo "qemu: ${RUN[*]}" >&2
     run_with_timeout "${RUN[@]}"
+    if [[ -n "$NAND_REBOOT_TMP" && -f "$S5M2_NAND_REBOOT_OUT" ]]; then
+        restart_from_nand ${restart_qemu_args[@]+"${restart_qemu_args[@]}"}
+    fi
     ;;
 esac

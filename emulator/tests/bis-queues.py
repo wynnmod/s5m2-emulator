@@ -44,11 +44,18 @@ def check(q, qmp):
     submit(67, 0x26)
     assert q(f'readq {rx + 8:#x}') == 0x02000026
 
+    assert q('readl 0x0df8003c') & 8 == 0
+    q('writel 0x1e00402c 1')
+    assert q('readl 0x0df8003c') & 8 == 8
+    q('writel 0x1e00402c 0')
+    assert q('readl 0x0df8003c') & 8 == 0
+    q('writel 0x1e00402c 1')
     qmp('system_reset')
     deadline = time.monotonic() + 5
     while q(f'readl {tx + 0x200:#x}') and time.monotonic() < deadline:
         time.sleep(.02)
     assert q(f'readq {tx + 0x200:#x}') == q(f'readq {rx + 0x200:#x}') == 0
+    assert q('readl 0x0df8003c') & 8 == 0
     assert q('readw 0x1e015260') == 0
     submit(0, 0x22)
     assert q(f'readl {tx + 0x204:#x}') == 0
@@ -61,7 +68,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='s5m2-bis-', dir='/tmp') as tmp:
         with machine(args.qemu.resolve(), Path(tmp), {'S5M2_BIS_SPI': '1'}) as clients:
             check(*clients)
-    print('PASS: stabilizer command and reply queues, status, wrap, backpressure and reset.')
+    print('PASS: stabilizer queues, standby acknowledgement and reset.')
 
 
 if __name__ == '__main__':
