@@ -7391,7 +7391,12 @@ static void s5m2_stage_rtos_payload(S5M2MachineState *s, const char *path,
                     "fbd818a9e883418ccf8c3a5c0dee53cf4f72eeab14511ec8c1f989a710a19ade";
                 offset = S5M2_PAYLOAD_OFFSET;
             } else if (ldl_le_p(header) == S5M2_PAYLOAD_UNPACKED_SIZE &&
-                       ldl_le_p(header + 4) == S5M2_PAYLOAD_SIZE) {
+                       ldl_le_p(header + 4) > 0 &&
+                       ldl_le_p(header + 4) <= S5M2_PAYLOAD_MAX_SIZE) {
+                /* 研究用途：允许改动过的块自带新长度（原厂长度写死在常量里，
+                 * 任何改动都会让 LZ4 体积变化，必须按包头长度读）。 */
+                unpacked_size = ldl_le_p(header);
+                size = ldl_le_p(header + 4);
                 offset = S5M2_PAYLOAD_OFFSET;
             }
         }
