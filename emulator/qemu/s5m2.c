@@ -21,6 +21,8 @@
 
 #include "qemu/osdep.h"
 #include "s5m2-jpeg.h"
+#include "s5m2-decomp.h"
+#include "s5m2-griffon.h"
 #include <math.h>
 #include <sys/mman.h>
 #include "qemu/bswap.h"
@@ -2430,6 +2432,8 @@ typedef struct S5M2MachineState {
     S5M2RszBank rsz[4]; /* input, output, geometry cores, blend */
     qemu_irq rsz_irq;
     S5M2Jpeg jpeg;
+    S5M2Decomp decomp;
+    S5M2Griffon griffon;
     MemoryRegion iefw_sram;
     S5M2ZoomWritePorts zoom_ports;
     S5M2Tdnr tdnr;
@@ -6749,14 +6753,20 @@ static void s5m2_ldcha_transfer(S5M2Stu *stu)
 static uint64_t s5m2_stu_read(void *opaque, hwaddr off, unsigned size)
 {
     S5M2Stu *stu = opaque;
+    uint32_t val = stu->regs[off / 4];
 
-    return stu->regs[off / 4];
+    s5m2_decomp_trace_read(&stu->machine->decomp, off, val);
+    return val;
 }
 
 static void s5m2_stu_write(void *opaque, hwaddr off, uint64_t value, unsigned size)
 {
     S5M2Stu *stu = opaque;
 
+    if (s5m2_decomp_handle_write(&stu->machine->decomp, stu->regs, off,
+                                 (uint32_t)value)) {
+        return;
+    }
     stu->regs[off / 4] = value;
     if (off == LDCHA_RUN && (value & 1)) {
         s5m2_ldcha_transfer(stu);
@@ -6780,6 +6790,7 @@ static void s5m2_stu_reset(void *opaque)
 
     memset(stu->regs, 0, sizeof(stu->regs));
     s5m2_ldcha_irq(stu, false);
+    s5m2_decomp_reset(&stu->machine->decomp);
 }
 
 enum {
@@ -8674,6 +8685,23 @@ static void s5m2_init(MachineState *machine)
         s5m2_jpeg_init(&s->jpeg, OBJECT(s), sysmem, 0x16e20000,
                        qemu_allocate_irq(s5m2_rtos_peripheral_irq, s,
                                          0x98 - S5M2_GIC_INTERNAL));
+        {
+            qemu_irq decomp_irqs[S5M2_DECOMP_NUM_IRQS];
+            qemu_irq griffon_irqs[S5M2_GRIFFON_TOTAL_IRQS];
+
+            for (unsigned i = 0; i < S5M2_DECOMP_NUM_IRQS; i++) {
+                decomp_irqs[i] = qemu_allocate_irq(s5m2_rtos_peripheral_irq, s,
+                                                   340 + i);
+            }
+            s5m2_decomp_init(&s->decomp, decomp_irqs);
+
+            for (unsigned i = 0; i < S5M2_GRIFFON_TOTAL_IRQS; i++) {
+                griffon_irqs[i] = qemu_allocate_irq(s5m2_rtos_peripheral_irq, s,
+                                                    349 + i);
+            }
+            s5m2_griffon_init(&s->griffon, OBJECT(s), sysmem,
+                              S5M2_GRIFFON_BASE, griffon_irqs);
+        }
         s5m2_create_adc(s, sysmem);
         s5m2_create_i2c(s, sysmem);
         s5m2_create_disp(s, sysmem);

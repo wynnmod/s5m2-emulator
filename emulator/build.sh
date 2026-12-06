@@ -39,7 +39,8 @@ for patch_file in "$HERE/qemu/arm-board-smc.patch" "$HERE/qemu/arm-gic-sgi1r.pat
         fi
     )
 done
-for model in s5m2.c s5m2-jpeg.c s5m2-jpeg.h s5m2-loader1-cpu.h s5m2-loader1-ddr.h \
+for model in s5m2.c s5m2-jpeg.c s5m2-jpeg.h s5m2-decomp.c s5m2-decomp.h \
+             s5m2-griffon.c s5m2-griffon.h s5m2-loader1-cpu.h s5m2-loader1-ddr.h \
              s5m2-loader1-dramc.h s5m2-sensor-rx.h s5m2-sen-raw.h s5m2-statistics.h s5m2-image-spi.h s5m2-shutter.h; do
     if ! cmp -s "$HERE/qemu/$model" "$QEMU_SOURCE/hw/arm/$model"; then
         cp "$HERE/qemu/$model" "$QEMU_SOURCE/hw/arm/$model"
@@ -52,13 +53,29 @@ text = path.read_text()
 prefix = "arm_ss.add(when: 'CONFIG_VEXPRESS', if_true: "
 old = (prefix + "files('s5m2.c'))\n",
        prefix + "[files('s5m2.c'), dependency('libturbojpeg')])\n",
-       prefix + "[files('s5m2.c', 's5m2-jpeg.c'), dependency('libturbojpeg')])\n")
-line = (prefix + "[files('s5m2.c', 's5m2-jpeg.c'), "
-        "dependency('libturbojpeg'), dependency('libjpeg')])\n")
-if line not in text:
+       prefix + "[files('s5m2.c', 's5m2-jpeg.c'), dependency('libturbojpeg')])\n",
+       prefix + "[files('s5m2.c', 's5m2-jpeg.c'), dependency('libturbojpeg'), dependency('libjpeg')])\n",
+       prefix + "[files('s5m2.c', 's5m2-jpeg.c', 's5m2-decomp.c', 's5m2-griffon.c'), "
+                "dependency('libturbojpeg'), dependency('libjpeg')])\n")
+block = (
+    "# S5M2 optional FFmpeg (libavcodec/libavutil) decode backend\n"
+    "s5m2_avcodec = dependency('libavcodec', required: false)\n"
+    "s5m2_avutil = dependency('libavutil', required: false)\n"
+    "s5m2_ffmpeg_deps = []\n"
+    "if s5m2_avcodec.found() and s5m2_avutil.found()\n"
+    "  s5m2_ffmpeg_deps = [declare_dependency(compile_args: ['-DS5M2_HAVE_FFMPEG=1'], "
+    "dependencies: [s5m2_avcodec, s5m2_avutil])]\n"
+    "endif\n"
+    + prefix + "[files('s5m2.c', 's5m2-jpeg.c', 's5m2-decomp.c', 's5m2-griffon.c'), "
+               "dependency('libturbojpeg'), dependency('libjpeg')] + s5m2_ffmpeg_deps)\n"
+)
+if block not in text:
     for previous in old:
         text = text.replace(previous, '')
-    path.write_text(text.rstrip() + '\n\n' + line)
+    marker = "# S5M2 optional FFmpeg (libavcodec/libavutil) decode backend\n"
+    if marker in text:
+        text = text[:text.index(marker)]
+    path.write_text(text.rstrip() + '\n\n' + block)
     print("meson.build updated")
 else:
     print("meson.build already up to date")
