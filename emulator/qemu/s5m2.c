@@ -2360,6 +2360,20 @@ typedef struct S5M2SdDmaWindow {
     uint64_t bank_register;
 } S5M2SdDmaWindow;
 
+typedef struct S5M2SdDiag {
+    MemoryRegion mmio;
+    MemoryRegion *inner;
+    struct S5M2MachineState *machine;
+    unsigned slot;
+    bool int_clk_stable_seen;
+    bool prnsts_read;
+    bool warn_clkcon_stable;
+    bool warn_halfword_read;
+    bool warn_halfword_write;
+    bool warn_prnsts;
+    bool warn_ctrl_dirty;
+} S5M2SdDiag;
+
 typedef struct S5M2MachineState {
     MachineState parent_obj;
     struct arm_boot_info boot;
@@ -2372,6 +2386,11 @@ typedef struct S5M2MachineState {
     MemoryRegion sd_dma[2];
     S5M2SdDmaWindow sd_dma_window[2];
     MemoryRegion sd_dma_sram[2];
+    S5M2SdDiag sd_diag[2];
+    uint32_t sd_ctrl_dirty_mask;
+    uint32_t sd_ctrl_clkstop1;
+    uint32_t sd_ctrl_clksel1;
+    uint32_t sd_ctrl_pinmux;
     MemoryRegion sd_mode_mmio[2];
     uint32_t sd_mode[2];
     S5M2Loader1Control loader1_control;
@@ -2607,6 +2626,123 @@ static void s5m2_sd_dma_reset(void *opaque)
     s5m2_sd_dma_select(opaque, 0);
 }
 
+static void s5m2_sd_diag_reset(void *opaque)
+{
+    S5M2SdDiag *d = opaque;
+
+    d->int_clk_stable_seen = false;
+    d->prnsts_read = false;
+    d->warn_clkcon_stable = false;
+    d->warn_halfword_read = false;
+    d->warn_halfword_write = false;
+    d->warn_prnsts = false;
+    d->warn_ctrl_dirty = false;
+}
+
+static void s5m2_sd_diag_check_ctrl(S5M2SdDiag *d)
+{
+    S5M2MachineState *ms = d->machine;
+
+    if ((ms->sd_ctrl_dirty_mask & BIT(d->slot)) && !d->warn_ctrl_dirty) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "s5m2: sd%u accessed after 0x0D15xxxx clock/pinmux write "
+                      "(CLKSTOP1=%#x CLKSEL1=%#x PINMUX_01AC=%#x; "
+                      "hardware gating/mux coupling not enforced)\n",
+                      d->slot + 1, ms->sd_ctrl_clkstop1,
+                      ms->sd_ctrl_clksel1, ms->sd_ctrl_pinmux);
+        d->warn_ctrl_dirty = true;
+        ms->sd_ctrl_dirty_mask &= ~BIT(d->slot);
+    }
+}
+
+static uint64_t s5m2_sd_diag_read(void *opaque, hwaddr off, unsigned size)
+{
+    S5M2SdDiag *d = opaque;
+    uint64_t val = 0;
+
+    s5m2_sd_diag_check_ctrl(d);
+    if (size == 2 && (off == 0x2c || off == 0x30 || off == 0x34) &&
+        !d->warn_halfword_read) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "s5m2: sd%u 16-bit read at +%#x (Boot ROM uses 32-bit RMW; "
+                      "real M20V bridge width unverified)\n",
+                      d->slot + 1, (unsigned)off);
+        d->warn_halfword_read = true;
+    }
+    memory_region_dispatch_read(d->inner, off, &val,
+                                size_memop(size) | MO_LE,
+                                MEMTXATTRS_UNSPECIFIED);
+    if (off == 0x24) {
+        d->prnsts_read = true;
+    }
+    if (off == 0x2c && (val & 0x2)) {
+        d->int_clk_stable_seen = true;
+    }
+    return val;
+}
+
+static void s5m2_sd_diag_write(void *opaque, hwaddr off, uint64_t val,
+                               unsigned size)
+{
+    S5M2SdDiag *d = opaque;
+
+    s5m2_sd_diag_check_ctrl(d);
+    if (size == 2 && (off == 0x2c || off == 0x30 || off == 0x34) &&
+        !d->warn_halfword_write) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "s5m2: sd%u 16-bit write at +%#x (Boot ROM uses 32-bit RMW; "
+                      "real M20V bridge width unverified)\n",
+                      d->slot + 1, (unsigned)off);
+        d->warn_halfword_write = true;
+    }
+    if (off == 0x2c && (size == 2 || size == 4)) {
+        if ((val & 0x5) == 0x5 && !d->int_clk_stable_seen &&
+            !d->warn_clkcon_stable) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "s5m2: sd%u CLKCON write %#x sets INT_CLK_EN+SD_CLK_EN "
+                          "without polling INT_CLK_STABLE\n",
+                          d->slot + 1, (unsigned)val);
+            d->warn_clkcon_stable = true;
+        }
+        if (!(val & 0x1)) {
+            d->int_clk_stable_seen = false;
+        }
+        if (size == 4 && (val & 0x01000000)) {
+            d->int_clk_stable_seen = false;
+            d->prnsts_read = false;
+        }
+    } else if (off == 0x2f && size == 1 && (val & 0x1)) {
+        d->int_clk_stable_seen = false;
+        d->prnsts_read = false;
+    }
+    if ((off == 0x0c && size == 4 && ((val >> 24) & 0x3f) == 17) ||
+        (off == 0x0e && size == 2 && ((val >> 8) & 0x3f) == 17) ||
+        (off == 0x0f && size == 1 && (val & 0x3f) == 17)) {
+        if (!d->prnsts_read && !d->warn_prnsts) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "s5m2: sd%u CMD17 issued without reading PRNSTS "
+                          "inhibit bits\n",
+                          d->slot + 1);
+            d->warn_prnsts = true;
+        }
+        d->prnsts_read = false;
+    }
+    memory_region_dispatch_write(d->inner, off, val,
+                                 size_memop(size) | MO_LE,
+                                 MEMTXATTRS_UNSPECIFIED);
+}
+
+static const MemoryRegionOps s5m2_sd_diag_ops = {
+    .read = s5m2_sd_diag_read,
+    .write = s5m2_sd_diag_write,
+    .valid = {
+        .min_access_size = 1,
+        .max_access_size = 4,
+        .unaligned = false,
+    },
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
 static void s5m2_create_sd_slots(S5M2MachineState *s, MemoryRegion *sysmem)
 {
     static const hwaddr base[] = { 0x19820000, 0x19824000 };
@@ -2616,6 +2752,7 @@ static void s5m2_create_sd_slots(S5M2MachineState *s, MemoryRegion *sysmem)
         DriveInfo *drive = drive_get_by_index(IF_SD, i);
         DeviceState *host, *card;
         SysBusDevice *sysbus;
+        MemoryRegion *inner;
         S5M2SdDmaWindow *window = &s->sd_dma_window[i];
 
         if (!drive) {
@@ -2646,12 +2783,20 @@ static void s5m2_create_sd_slots(S5M2MachineState *s, MemoryRegion *sysmem)
         qdev_prop_set_uint8(host, "sd-spec-version", 3);
         qdev_prop_set_uint8(host, "uhs", UHS_I);
         sysbus_realize_and_unref(sysbus, &error_fatal);
-        sysbus_mmio_map(sysbus, 0, base[i]);
+        inner = sysbus_mmio_get_region(sysbus, 0);
+        s->sd_diag[i].inner = inner;
+        s->sd_diag[i].machine = s;
+        s->sd_diag[i].slot = i;
+        memory_region_init_io(&s->sd_diag[i].mmio, OBJECT(s), &s5m2_sd_diag_ops,
+                              &s->sd_diag[i], i ? "sd2-diag" : "sd1-diag",
+                              memory_region_size(inner));
+        memory_region_add_subregion(sysmem, base[i], &s->sd_diag[i].mmio);
+        qemu_register_reset(s5m2_sd_diag_reset, &s->sd_diag[i]);
         memory_region_init_io(&s->sd_mode_mmio[i], OBJECT(s),
                               &s5m2_sd_mode_ops, &s->sd_mode[i],
                               i ? "sd2-mode" : "sd1-mode", sizeof(uint32_t));
-        memory_region_add_subregion(sysmem, base[i] + 0x200,
-                                    &s->sd_mode_mmio[i]);
+        memory_region_add_subregion_overlap(sysmem, base[i] + 0x200,
+                                            &s->sd_mode_mmio[i], 1);
         sysbus_connect_irq(sysbus, 0,
                            qemu_allocate_irq(s5m2_rtos_peripheral_irq, s, spi[i]));
 
@@ -7381,6 +7526,11 @@ static uint64_t s5m2_doorbell_read(void *opaque, hwaddr off, unsigned size)
             v |= BIT(11);
             break;
         case 0x101c:
+            /*
+             * Cold reset leaves 0x0D15101C unconfigured until Loader1 table
+             * 0x0820D410 sets internal pull-ups on bits [0,3] and outputs on
+             * bits [1,2]. Playback (GPIO 103) is active low on bit 7.
+             */
             v |= BIT(0) | BIT(3) | BIT(7);
             /* Playback is active low on GPIO 103. */
             if (ms->micon_uart &&
@@ -7394,6 +7544,11 @@ static uint64_t s5m2_doorbell_read(void *opaque, hwaddr off, unsigned size)
             v |= BIT(12);
             break;
         case 0x1030:
+            /*
+             * Cold reset leaves bit 5 low (it is an output driven high later by
+             * Loader1 table 0x0820D410 at 0x0820D938). Bits 0 and 4 are Slot 1
+             * (GPIO 176) and Slot 2 (GPIO 180) active-low card detect inputs.
+             */
             v |= BIT(0) | BIT(1) | BIT(2) | BIT(4);
             if (ms->micon_uart) {
                 uint16_t keys = ms->micon_uart->keys_down |
@@ -7443,7 +7598,36 @@ static void s5m2_doorbell_write(void *opaque, hwaddr off, uint64_t val, unsigned
         return;
     }
     s5m2_shutter_gpio_write(&ms->shutter, off, val, size);
-    memcpy(s5m2_doorbell_ram + off, &val, size);
+    if (off >= 0x1000 && off < 0x1500 && size == 4) {
+        /*
+         * Milbeaut M20V pinctrl banks (PDR/DDR/EPCR/PUDER/PUDCR) strobe the
+         * lower 16 bits using the upper 16 bits as a per-bit write mask.
+         */
+        uint32_t cur = ldl_le_p(s5m2_doorbell_ram + off);
+        uint16_t mask = val >> 16;
+        uint32_t next = (cur & ~(uint32_t)mask) | ((uint32_t)(val & 0xffff) & mask);
+        stl_le_p(s5m2_doorbell_ram + off, next & 0xffff);
+    } else {
+        memcpy(s5m2_doorbell_ram + off, &val, size);
+    }
+    if (size == 4) {
+        switch (off) {
+        case 0x01ac:
+            ms->sd_ctrl_pinmux = val;
+            ms->sd_ctrl_dirty_mask |= BIT(0) | BIT(1);
+            break;
+        case 0x2000:
+            ms->sd_ctrl_clksel1 = val;
+            ms->sd_ctrl_dirty_mask |= BIT(0) | BIT(1);
+            break;
+        case 0x20a0:
+            ms->sd_ctrl_clkstop1 = val;
+            ms->sd_ctrl_dirty_mask |= BIT(0) | BIT(1);
+            break;
+        default:
+            break;
+        }
+    }
 
     if (off == S5M2_DOORBELL_OFF && (val & 1) && ms && !ms->loader1_board) {
         /* 第 164 轮：真实 DTB 里 ipcu 通道用的中断是 SPI 25/26
@@ -7478,6 +7662,17 @@ static void s5m2_doorbell_write(void *opaque, hwaddr off, uint64_t val, unsigned
                         (hwaddr)S5M2_RTOS_WAITFLAG);
         }
     }
+}
+
+static void s5m2_doorbell_reset(void *opaque)
+{
+    S5M2MachineState *ms = opaque;
+
+    memset(s5m2_doorbell_ram + 0x1000, 0, 0x500);
+    ms->sd_ctrl_dirty_mask = 0;
+    ms->sd_ctrl_clkstop1 = 0;
+    ms->sd_ctrl_clksel1 = 0;
+    ms->sd_ctrl_pinmux = 0;
 }
 
 static const MemoryRegionOps s5m2_doorbell_ops = {
@@ -8148,6 +8343,7 @@ static void s5m2_init(MachineState *machine)
     }
     stl_le_p(s5m2_doorbell_ram + S5M2_USIO_CLOCK_OFF, S5M2_USIO_CLOCK_100MHZ);
     memory_region_add_subregion(sysmem, 0xD150000, &s->doorbell_mr);
+    qemu_register_reset(s5m2_doorbell_reset, s);
 
     memory_region_init_ram(&s->lowram, NULL, "s5m2.lowram",
                            S5M2_LOWRAM_SIZE, &error_fatal);
