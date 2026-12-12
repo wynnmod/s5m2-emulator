@@ -61,6 +61,8 @@ python3 emulator/tests/stock-capture.py
 
 真机探测还记录了 `0x0dff4000` 的 Boot Mode Strap 值 `0x70000007`，其低 4 位对应 NAND 启动模式 7。Boot ROM 和 NFC 共用的暂存 SRAM 可读窗口为 `0x18000000` 至 `0x18007fff`，访问 `0x18008000` 会触发总线挂起。 [真机探测记录](https://github.com/wynnmod/s5m2-emulator/pull/4)
 
+注意实机转储中的 `01_bootrom_0x00000000.bin` 前 64 KiB 为服务模式 SRAM 视图，完整 Mask Boot ROM 位于 `02_spl_256k_0x08000000.bin`（`0x10000..0x20000` 一致）。对于冷启动按键与 SDHCI 调试场景，模拟器对 `0x0d151000..0x0d1514ff` 的 GPIO 银行实现了 Milbeaut 高 16 位写使能掩码与复位清零语义（保留冷启默认值与 `0x0820d410` 之后的差异：如 `0x0d151030` `bit 4` 对应卡槽 2 CD、`bit 5` 为后续配置的输出引脚），并在启用 `-d guest_errors` 时对 16-bit 访问、未轮询 `INT_CLK_STABLE` 的 `CLKCON` 写入、未读 `PRNSTS` 直接发 `CMD17` 以及 `0x0d1520a0`/`0x0d152000`/`0x0d1501ac` 写后访问 SDHCI 输出非侵入式告警；相关寄存器耦合与时钟门控极性仍在真机验证中，模拟器暂不强制拦截。
+
 直接运行 QEMU 时，可以通过 `S5M2_BOOTROM=/path/to/bootrom.bin` 将已有的 Mask Boot ROM 转储以只读方式映射到 `0x00000000`，并在 `0x08000000` 提供同一份内容的镜像。映射窗口为 256 KiB，接受去掉尾部填充的转储，较短镜像的尾部补零。可运行 `python3 emulator/tests/bootrom.py` 用合成数据验证映射、写保护和输入校验。
 
 DDR PHY 用理想通道和近似时延响应训练流程。真实 PHY 微码执行和电气校准仍待验证。测试覆盖损坏微码、独立通道应答及确认时序。真机保留模式下的 1215 项校准记录可以用测试的 `--capture` 独立核对。
